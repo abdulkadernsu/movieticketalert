@@ -18,9 +18,10 @@ NOW = datetime(2026, 12, 13, 8, 0, tzinfo=DHAKA)
 TOKEN = "123:TESTTOKEN"
 
 
-def movie(slug="doomsday", title="Avengers: Doomsday", now_showing=False, release="2026-12-18"):
+def movie(slug="doomsday", title="Avengers: Doomsday", now_showing=False, release="2026-12-18",
+          poster="https://cdn.test/poster.png"):
     return {"id": f"id-{slug}", "slug": slug, "title": {"en": title},
-            "releaseDate": release, "isNowShowing": now_showing,
+            "releaseDate": release, "isNowShowing": now_showing, "posterUrl": poster,
             "releaseClassification": "Released" if now_showing else "ComingSoon"}
 
 
@@ -81,12 +82,14 @@ class FakeTelegram(TelegramChannel):
         if method == "getUpdates":
             offset = payload.get("offset", 0)
             return [u for u in self.inbox if u["update_id"] >= offset]
-        if method in ("sendMessage", "editMessageText"):
+        if method in ("sendMessage", "editMessageText", "sendPhoto", "editMessageCaption"):
             if payload["chat_id"] in self.gone:
                 raise TelegramError(403, "Forbidden: bot was blocked by the user")
             labels = [b.get("text", "") for row in
                       (payload.get("reply_markup", {}).get("inline_keyboard", [])) for b in row]
-            recorded = payload.get("text", "") + (" | " + " | ".join(labels) if labels else "")
+            body = payload.get("text") or payload.get("caption") or ""
+            photo = f" [photo:{payload['photo']}]" if payload.get("photo") else ""
+            recorded = body + photo + (" | " + " | ".join(labels) if labels else "")
             self.outbox.append((str(payload["chat_id"]), recorded))
         return True
 
@@ -257,6 +260,20 @@ class BotTests(unittest.TestCase):
         self.assertEqual(bot.subscribers_for("dune"), {"55"})
         bot.taps(55, "uns:dune")
         self.assertEqual(bot.subscribers_for("dune"), set())
+
+    def test_detail_card_shows_the_poster(self):
+        feed = FakeFeed(); feed.add(movie("dune", title="Dune", poster="https://cdn.test/d.png"))
+        _, bot = make_tracker(feed)
+        bot.taps(55, "m:dune")
+        self.assertTrue(any("[photo:https://cdn.test/d.png]" in t for t in bot.to("55")))
+
+    def test_detail_falls_back_to_text_without_a_poster(self):
+        feed = FakeFeed(); feed.add(movie("dune", title="Dune", poster=""))
+        _, bot = make_tracker(feed)
+        bot.taps(55, "m:dune")
+        shown = bot.to("55")
+        self.assertTrue(any("Dune" in t for t in shown))
+        self.assertFalse(any("[photo:" in t for t in shown))
 
     def test_stop_removes_all_alerts(self):
         feed = FakeFeed(); feed.add(movie("a")); feed.add(movie("b"))

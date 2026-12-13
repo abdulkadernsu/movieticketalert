@@ -285,15 +285,15 @@ class TelegramChannel:
         elif data == "mine":
             self._send_mine(chat, message_id)
         elif data.startswith("m:"):
-            self._send_detail(chat, data[2:], message_id)
+            self._send_detail(chat, data[2:], message_id, edit=False)
         elif data.startswith("sub:"):
             self._subscribe(chat, data[4:])
             toast = "🔔 Alert set"
-            self._send_detail(chat, data[4:], message_id)
+            self._send_detail(chat, data[4:], message_id, edit=True)
         elif data.startswith("uns:"):
             self._unsubscribe(chat, data[4:])
             toast = "🔕 Alert removed"
-            self._send_detail(chat, data[4:], message_id)
+            self._send_detail(chat, data[4:], message_id, edit=True)
         try:
             self._call("answerCallbackQuery", {"callback_query_id": query.get("id"), "text": toast})
         except TelegramError:
@@ -331,12 +331,14 @@ class TelegramChannel:
         rows.append([{"text": "⬅ Menu", "callback_data": "home"}])
         self._send_one(chat, text, silent=False, keyboard=rows, message_id=message_id)
 
-    def _send_detail(self, chat: str, slug: str, message_id=None) -> None:
+    def _send_detail(self, chat: str, slug: str, message_id=None, edit: bool = False) -> None:
+        """Show a film as a poster card. `edit` updates the card the button sits on;
+        otherwise a fresh card is sent (the browse list it was tapped from stays put)."""
         movie = self._find(slug)
         if not movie:
             self._send_one(chat, "That film is no longer listed.", silent=False,
                            keyboard=[[{"text": "⬅ Menu", "callback_data": "home"}]],
-                           message_id=message_id)
+                           message_id=message_id if edit else None)
             return
         title = text_of(movie.get("title")) or slug
         subscribed = slug in self.subs.get(chat, set())
@@ -358,8 +360,31 @@ class TelegramChannel:
             keyboard.append([{"text": "🔔 Alert me", "callback_data": f"sub:{slug}"[:64]}])
         if open_now and self.cfg:
             keyboard.append([{"text": "🎟 Book now", "url": self.cfg.movie_url(slug)}])
-        keyboard.append([{"text": "⬅ Back", "callback_data": "list:ns" if is_now_showing(movie) else "list:cs"}])
-        self._send_one(chat, "\n".join(lines), silent=False, keyboard=keyboard, message_id=message_id)
+        keyboard.append([{"text": "⬅ Back",
+                          "callback_data": "list:ns" if is_now_showing(movie) else "list:cs"}])
+        caption = "\n".join(lines)[:1024]
+        poster = str(movie.get("posterUrl") or movie.get("bannerUrl") or "")
+        markup = {"inline_keyboard": keyboard}
+
+        if edit and message_id is not None:
+            try:
+                method = "editMessageCaption" if poster else "editMessageText"
+                payload = {"chat_id": chat, "message_id": message_id, "reply_markup": markup}
+                payload["caption" if poster else "text"] = caption
+                if not poster:
+                    payload["disable_web_page_preview"] = True
+                self._call(method, payload)
+                return
+            except TelegramError:
+                pass   # the card could not be edited in place; fall through to a fresh one
+        if poster:
+            try:
+                self._call("sendPhoto", {"chat_id": chat, "photo": poster,
+                                         "caption": caption, "reply_markup": markup})
+                return
+            except TelegramError:
+                pass   # Telegram could not fetch the image; show text instead
+        self._send_one(chat, caption, silent=False, keyboard=keyboard)
 
     def _send_mine(self, chat: str, message_id=None) -> None:
         slugs = sorted(self.subs.get(chat, set()))
