@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import html
 import json
 import os
 import time
@@ -17,7 +18,7 @@ import urllib.request
 from datetime import datetime
 
 from .config import DHAKA
-from .detect import find_events, text_of
+from .detect import find_events, seat_map, text_of
 
 SEND_GAP_SECONDS = 0.05      # Telegram allows roughly 30 messages a second
 GONE_HINTS = ("blocked", "deactivated", "chat not found", "kicked", "not a member")
@@ -166,9 +167,11 @@ class TelegramChannel:
             raise TelegramError(0, f"unreachable ({type(error).__name__})") from None
 
     def _send_one(self, chat_id: str, text: str, silent: bool, keyboard=None,
-                  message_id=None) -> None:
+                  message_id=None, html: bool = False) -> None:
         payload = {"chat_id": chat_id, "text": text[:3900],
                    "disable_web_page_preview": True, "disable_notification": silent}
+        if html:
+            payload["parse_mode"] = "HTML"
         if keyboard is not None:
             payload["reply_markup"] = {"inline_keyboard": keyboard}
         method = "sendMessage"
@@ -300,6 +303,10 @@ class TelegramChannel:
             self._send_list(chat, data.split(":")[1], message_id)
         elif data == "mine":
             self._send_mine(chat, message_id)
+        elif data.startswith("map:"):
+            parts = data.split(":")
+            if len(parts) == 3 and parts[2].isdigit():
+                toast = self._send_seat_map(chat, parts[1], int(parts[2]))
         elif data.startswith("m:"):
             self._send_detail(chat, data[2:], message_id, edit=False)
         elif data.startswith("sub:"):
@@ -397,10 +404,10 @@ class TelegramChannel:
             keyboard.append([{"text": "🔕 Stop this alert", "callback_data": f"uns:{slug}"[:64]}])
         else:
             keyboard.append([{"text": "🔔 Alert me", "callback_data": f"sub:{slug}"[:64]}])
-        for event in selling_events[:8]:          # one booking button per branch
-            if event.book_url:
-                branch = event.venue.split(",")[0]
-                keyboard.append([{"text": f"🎟 Book — {branch}"[:64], "url": event.book_url}])
+        for index, event in enumerate(selling_events[:8]):   # one "see seats" button per branch
+            branch = event.venue.split(",")[0]
+            keyboard.append([{"text": f"🪑 Seats — {branch}"[:64],
+                              "callback_data": f"map:{slug}:{index}"[:64]}])
         keyboard.append([{"text": "⬅ Back",
                           "callback_data": "list:ns" if is_now_showing(movie) else "list:cs"}])
         caption = "\n".join(lines)[:1024]
@@ -426,6 +433,52 @@ class TelegramChannel:
             except TelegramError:
                 pass   # Telegram could not fetch the image; show text instead
         self._send_one(chat, caption, silent=False, keyboard=keyboard)
+
+    def _send_seat_map(self, chat: str, slug: str, index: int) -> str:
+        """Show a read-only seat map for one branch's soonest open show.
+
+        It only displays which seats are free; picking seats and paying happen on
+        the official page the Book button links to. Returns a short toast string.
+        """
+        movie = self._find(slug)
+        if not movie:
+            return "That film isn't listed anymore."
+        try:
+            shows = self.feed.shows(movie["id"]) if self.feed else []
+            events = find_events(movie, shows, self._venues(),
+                                 datetime.now(DHAKA).date(),
+                                 self.cfg.primary_venue if self.cfg else "bashundhara",
+                                 show_url=self.cfg.show_url if self.cfg else None)
+            selling = [e for e in events if e.kind == "selling"]
+        except Exception:  # noqa: BLE001
+            return "Couldn't load seats just now — try again."
+        if index >= len(selling):
+            self._send_detail(chat, slug, edit=False)
+            return "Those seats aren't open now."
+        event = selling[index]
+        try:
+            grid, free, total = seat_map(self.feed.availability(event.show_id))
+        except Exception:  # noqa: BLE001
+            grid, free, total = "", event.seats_left, event.seats_total
+
+        title = text_of(movie.get("title")) or slug
+        when = event.lines[0].split(": ", 1)[-1] if event.lines else ""
+        seats_note = f"{free} of {total} free" if free is not None and total else "see below"
+        head = (f"🎬 {html.escape(title)} — {html.escape(event.venue)}\n"
+                f"🕒 {html.escape(when)}  ·  {seats_note}\n\n")
+        if grid:
+            text = (head + f"<pre>{html.escape(grid)}</pre>\n"
+                    "· = free   ✕ = taken\n\n"
+                    "Tap Book to pick your seats and pay on the official page.")
+        else:
+            text = head + "Seat details aren't available for this show right now."
+
+        keyboard = []
+        if event.book_url:
+            keyboard.append([{"text": "🎟 Book these seats", "url": event.book_url}])
+        keyboard.append([{"text": "⬅ Back", "callback_data": f"m:{slug}"[:64]}])
+        self._send_one(chat, text, silent=False, keyboard=keyboard, html=True)
+        return ""
 
     def _send_mine(self, chat: str, message_id=None) -> None:
         slugs = sorted(self.subs.get(chat, set()))

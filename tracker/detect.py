@@ -23,6 +23,7 @@ class Event:
     primary: bool = False
     lines: list[str] = field(default_factory=list)
     book_url: str = ""       # deep link to the seat page of this branch's soonest open show
+    show_id: str = ""        # id of that soonest show, for the read-only seat map
     seats_left: int | None = None    # seats free at that soonest show
     seats_total: int | None = None
 
@@ -65,6 +66,42 @@ def _int(value) -> int | None:
     return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
+def _seat_taken(seat: dict) -> bool:
+    return (str(seat.get("status") or "").lower() != "available"
+            or bool(seat.get("onlineLocked")) or bool(seat.get("onlineHold")))
+
+
+def seat_map(availability: dict) -> tuple[str, int | None, int | None]:
+    """Build a read-only seat map from a show's live availability.
+
+    Returns (grid, free, total). `grid` is plain monospace text (meant to sit in a
+    <pre> block): rows are seat rows, · is a free seat, ✕ a taken one, space an aisle.
+    Empty grid when the feed gives no seat detail. Never holds or books anything.
+    """
+    seats = [s for s in (availability.get("seats") or []) if isinstance(s, dict)]
+    free = _int(availability.get("availableSeats"))
+    total = _int(availability.get("totalSeats")) or (len(seats) or None)
+    rows: dict[str, dict[int, dict]] = {}
+    cols: set[int] = set()
+    for seat in seats:
+        col = _int(seat.get("column"))
+        if col is None:
+            continue
+        rows.setdefault(str(seat.get("row") or "?"), {})[col] = seat
+        cols.add(col)
+    if not cols:
+        return ("", free, total)
+    col_list = sorted(cols)
+    grid_width = len(col_list) * 2 - 1
+    pad = "   "                                   # under the 2-char row label + space
+    lines = [pad + "SCREEN".center(grid_width), pad + "─" * grid_width]
+    for row in sorted(rows):
+        cells = [("✕" if _seat_taken(s) else "·") if (s := rows[row].get(col)) else " "
+                 for col in col_list]
+        lines.append(f"{row:<2} " + " ".join(cells))
+    return ("\n".join(lines), free, total)
+
+
 def _show_sort_key(show: dict) -> tuple[str, str]:
     return (str(show.get("date") or ""), str(show.get("time") or ""))
 
@@ -103,13 +140,14 @@ def find_events(movie: dict, shows: list[dict], venue_names: dict[str, str], tod
                 continue  # the stronger "selling" alert covers this branch
             name = venue_names.get(venue_id) or f"Branch {venue_id[:8]}"
             soonest = min(venue_shows, key=_show_sort_key)
+            show_id = str(soonest.get("id") or "")
             book_url = ""
-            if kind == "selling" and show_url is not None and soonest.get("id"):
-                book_url = show_url(str(soonest["id"]))
+            if kind == "selling" and show_url is not None and show_id:
+                book_url = show_url(show_id)
             events.append(Event(
                 key=f"{kind}:{venue_id}", kind=kind, venue=name,
                 primary=bool(primary_keyword) and primary_keyword in name.lower(),
-                lines=_show_lines(venue_shows), book_url=book_url,
+                lines=_show_lines(venue_shows), book_url=book_url, show_id=show_id,
                 seats_left=_int(soonest.get("availableSeats")),
                 seats_total=_int(soonest.get("totalSeats")),
             ))

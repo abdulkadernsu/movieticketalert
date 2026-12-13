@@ -7,7 +7,7 @@ from unittest import mock
 
 from tracker.config import DHAKA, load_config
 from tracker.core import Tracker
-from tracker.detect import find_events, render
+from tracker.detect import find_events, render, seat_map
 from tracker.notify import TelegramChannel, TelegramError, seal, unseal
 from tracker.state import FileStore, MemoryStore
 
@@ -40,7 +40,16 @@ class FakeFeed:
     def __init__(self):
         self.movies = {}
         self.shows_by_id = {}
+        self.avail = {}
         self.fail = False
+
+    def set_availability(self, show_id, seats, available, total):
+        self.avail[show_id] = {"seats": seats, "availableSeats": available, "totalSeats": total}
+
+    def availability(self, show_id):
+        if self.fail:
+            raise TimeoutError("feed down")
+        return self.avail.get(show_id, {"seats": [], "availableSeats": None, "totalSeats": None})
 
     def add(self, mv, shows=None):
         self.movies[mv["slug"]] = mv
@@ -286,11 +295,12 @@ class BotTests(unittest.TestCase):
         bot.taps(55, "m:dune")
         self.assertTrue(any("[photo:https://cdn.test/d.png]" in t for t in bot.to("55")))
 
-    def test_detail_card_links_straight_to_seat_selection_when_open(self):
+    def test_seat_map_links_straight_to_seat_selection_when_open(self):
         feed = FakeFeed()
         feed.add(movie("dune", title="Dune", now_showing=True), [dict(show(), id="show-9")])
         _, bot = make_tracker(feed)
-        bot.taps(55, "m:dune")
+        bot.taps(55, "m:dune")            # detail card
+        bot.taps(55, "map:dune:0")        # seat map carries the official booking link
         self.assertTrue(any("/shows/show-9/seats" in t for t in bot.to("55")))
 
     def test_detail_card_names_the_branches_with_a_button_each(self):
@@ -303,14 +313,41 @@ class BotTests(unittest.TestCase):
         self.assertIn("Bashundhara City Shopping Mall", card)   # branch named in the text
         self.assertIn("SKS Tower", card)
         self.assertIn("37/248 seats", card)                     # available seats shown
-        self.assertIn("Book — Bashundhara City Shopping Mall", card)  # per-branch button
-        self.assertIn("/shows/b1/seats", card)
+        self.assertIn("Seats — Bashundhara City Shopping Mall", card)  # per-branch seats button
         self.assertLess(card.index("Bashundhara"), card.index("SKS"))  # primary first
 
     def test_alert_shows_seats_left_per_branch(self):
         events = find_events(movie(), [show(BASHUNDHARA, available=12, total=248)], VENUES, TODAY)
         _, body = render(events, "Doomsday", "https://x.test/m")
         self.assertIn("12 of 248 seats left", body)
+
+    def test_seat_map_shows_free_and_taken_seats(self):
+        feed = FakeFeed()
+        feed.add(movie("dune", title="Dune", now_showing=True),
+                 [dict(show(BASHUNDHARA), id="show-x")])
+        feed.set_availability("show-x", seats=[
+            {"row": "A", "column": 1, "status": "Available"},
+            {"row": "A", "column": 2, "status": "Booked"},
+            {"row": "B", "column": 1, "status": "Available"},
+        ], available=2, total=3)
+        _, bot = make_tracker(feed)
+        bot.taps(55, "m:dune")                        # detail card offers a Seats button
+        self.assertIn("Seats — Bashundhara City Shopping Mall", bot.to("55")[-1])
+        bot.taps(55, "map:dune:0")                    # open the read-only seat map
+        mp = bot.to("55")[-1]
+        self.assertIn("· = free", mp)
+        self.assertIn("✕", mp)                         # the booked seat is drawn as taken
+        self.assertIn("2 of 3 free", mp)
+        self.assertIn("Book these seats", mp)         # booking still happens on the official page
+
+    def test_seat_map_renders_grid_from_availability(self):
+        grid, free, total = seat_map({"availableSeats": 1, "totalSeats": 2, "seats": [
+            {"row": "A", "column": 1, "status": "Available"},
+            {"row": "A", "column": 2, "status": "Booked"}]})
+        self.assertEqual((free, total), (1, 2))
+        self.assertIn("A ", grid)
+        self.assertIn("·", grid)
+        self.assertIn("✕", grid)
 
     def test_detail_falls_back_to_text_without_a_poster(self):
         feed = FakeFeed(); feed.add(movie("dune", title="Dune", poster=""))

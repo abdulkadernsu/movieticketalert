@@ -58,6 +58,15 @@ class Feed:
         return [s for s in _as_list(get_json(f"{self.api_base}/inventory/api/shows?{query}"))
                 if isinstance(s, dict)]
 
+    def availability(self, show_id: str) -> dict:
+        """Live seat list for one show: which specific seats are free vs taken.
+
+        Read-only — the same public data the site's seat page loads. We never
+        hold or book a seat; selecting and paying happen on the official page.
+        """
+        data = get_json(f"{self.api_base}/inventory/api/shows/{show_id}/availability")
+        return data if isinstance(data, dict) else {}
+
     def listing(self, kind: str, force: bool = False) -> list[dict]:
         """One of the site's curated lists: "on-sale" (now showing) or "coming-soon".
 
