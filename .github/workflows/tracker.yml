@@ -1,0 +1,90 @@
+name: Doomsday ticket tracker
+
+# How this stays running around the clock:
+#  - "track" checks the site every few seconds for about 5.5 hours (GitHub caps a job at 6).
+#  - Two minutes before it ends, it queues the next run itself (chained = true), which
+#    waits in the same concurrency group and takes over the moment the old run finishes.
+#  - The 10-minute schedule is only a watchdog: "guard" starts a tracker if none is running
+#    (first start, or after a crash) and otherwise exits within a few seconds.
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      test_alert:
+        description: "Send a test alert to Telegram/email and stop"
+        type: boolean
+        default: false
+      chained:
+        description: "Internal: set by the previous run when it hands over"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write   # save which alerts were sent (state.json on the tracker-state branch)
+  actions: write    # queue the next run; switch the workflow off after the release
+
+env:
+  TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+  TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+  SMTP_USER: ${{ secrets.SMTP_USER }}
+  SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+  EMAIL_TO: ${{ secrets.EMAIL_TO }}
+  SMTP_HOST: ${{ vars.SMTP_HOST }}
+  SMTP_PORT: ${{ vars.SMTP_PORT }}
+  MOVIE_SLUG: ${{ vars.MOVIE_SLUG }}
+  POLL_SECONDS: ${{ vars.POLL_SECONDS }}
+  PRIMARY_VENUE: ${{ vars.PRIMARY_VENUE }}
+
+jobs:
+  test-alert:
+    if: github.event_name == 'workflow_dispatch' && inputs.test_alert
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m tracker --test-alert
+
+  guard:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.test_alert) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHAINED: ${{ inputs.chained }}
+        run: |
+          if [ "$CHAINED" = "true" ]; then
+            echo "Handover from the previous run."
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          others=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/tracker.yml/runs?per_page=40" \
+            --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID) | select(.status != \"completed\")] | length") || others="unknown"
+          echo "Other tracker runs still active: $others"
+          if [ "$others" = "0" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  track:
+    needs: guard
+    if: needs.guard.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    concurrency:
+      group: doomsday-tracker
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Watch the site
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          WORKFLOW_FILE: tracker.yml
+          RUN_MINUTES: "330"
+        run: python3 -m tracker
