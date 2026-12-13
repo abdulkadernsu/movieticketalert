@@ -415,6 +415,10 @@ class TelegramChannel:
             parts = data.split(":")
             if len(parts) == 3 and parts[2].isdigit():
                 toast = self._open_picker(chat, parts[1], int(parts[2]), message_id)
+        elif data.startswith("times:"):
+            parts = data.split(":")
+            if len(parts) == 3 and parts[2].isdigit():
+                toast = self._send_times(chat, parts[1], int(parts[2]), message_id)
         elif data.startswith("s:"):
             toast = self._toggle_seat(chat, data[2:], message_id)
         elif data.startswith("sp:"):
@@ -528,6 +532,12 @@ class TelegramChannel:
             branch = event.venue.split(",")[0]
             keyboard.append([{"text": f"🪑 Seats — {branch}"[:64],
                               "callback_data": f"map:{slug}:{index}"[:64]}])
+            if len(event.showtimes) > 1:
+                keyboard.append([{"text": f"📅 All showtimes — {branch}"[:64],
+                                  "callback_data": f"times:{slug}:{index}"[:64]}])
+            elif event.book_url:
+                # Only one showtime here: skip the list, link straight to booking it.
+                keyboard.append([{"text": f"🎟 Book — {branch}"[:64], "url": event.book_url}])
         keyboard.append([{"text": "⬅ Back",
                           "callback_data": "list:ns" if is_now_showing(movie) else "list:cs"}])
         caption = "\n".join(lines)[:1024]
@@ -574,6 +584,35 @@ class TelegramChannel:
         show = next((s for s in shows if str(s.get("id")) == show_id), {})
         return {str(item.get("category")): int(item.get("price") or 0)
                 for item in (show.get("pricing") or []) if isinstance(item, dict)}
+
+    def _send_times(self, chat: str, slug: str, index: int, message_id=None) -> str:
+        """List every bookable date and time at one branch, each its own direct link.
+
+        Every button opens that exact showtime's official seat page in the person's
+        own browser — one tap from here straight to picking seats and paying.
+        """
+        movie, _shows, selling = self._selling(slug)
+        if not movie:
+            return "That film isn't listed anymore."
+        if index >= len(selling):
+            self._send_detail(chat, slug, edit=False)
+            return "Those showtimes aren't open now."
+        event = selling[index]
+        title = text_of(movie.get("title")) or slug
+        text = (f"🎬 {title} — {event.venue}\n\n"
+                "📅 Tap a time to open its seat page and book:")
+        keyboard = []
+        for showtime in event.showtimes[:20]:
+            bit = (f"  ({showtime.seats_left}/{showtime.seats_total})"
+                   if showtime.seats_left is not None and showtime.seats_total else "")
+            label = f"{showtime.label}{bit}"[:64]
+            if showtime.book_url:
+                keyboard.append([{"text": label, "url": showtime.book_url}])
+        if len(event.showtimes) > 20:
+            text += f"\n\n(Showing the first 20 of {len(event.showtimes)}.)"
+        keyboard.append([{"text": "⬅ Back", "callback_data": f"m:{slug}"[:64]}])
+        self._send_one(chat, text, silent=False, keyboard=keyboard, message_id=message_id)
+        return ""
 
     def _open_picker(self, chat: str, slug: str, index: int, message_id=None) -> str:
         """Open the seat picker for one branch's soonest open show."""

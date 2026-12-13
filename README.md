@@ -16,16 +16,23 @@ Open the bot and press **Start**. You'll see a menu:
 Commands: `/start` menu · `/movies` the list · `/alerts` your films · `/stop` cancel all.
 
 Each film's alert goes only to the people who asked for it, lists each branch (Bashundhara
-City first) with dates and times, and gives each branch a **direct link to that showtime's
-seat-selection page** on the official site. An alert is sent once per person per branch, so
-you never get the same one twice.
+City first) with dates and times, and gives **one direct link per showtime straight to its
+seat-selection page** on the official site — a different link for every date and time, not
+just the soonest one. An alert is sent once per person per branch, so you never get the
+same one twice.
 
 ## Seats and booking
 
-Tapping **🪑 Seats** opens a live map of the hall: `·` is free, `✕` is taken. The
-**🎟 Book these seats** button under it opens that showtime's seat page on the official
-site, where you pick the seats and pay. You book and pay yourself on starcineplex.com; the
-bot never handles seats or money.
+On a film's card:
+
+- **🪑 Seats** opens a live map of the hall for the soonest open show: `·` is free, `✕` is
+  taken, with a **🎟 Book** button straight to that showtime's seat page.
+- **📅 All showtimes** (shown when a branch has more than one date or time) lists every
+  one of them, each its own button that opens that exact showtime's seat page — pick the
+  time you actually want, not just whichever is soonest.
+
+Either way, you pick the seats and pay on the official site yourself; the bot never
+handles seats or money.
 
 ### Why the bot does not grab seats for you
 

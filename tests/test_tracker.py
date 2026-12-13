@@ -180,8 +180,25 @@ class DetectTests(unittest.TestCase):
                              show_url=lambda sid: f"https://x.test/shows/{sid}/seats")
         selling = next(e for e in events if e.kind == "selling")
         self.assertEqual(selling.book_url, "https://x.test/shows/early/seats")
+
+    def test_render_links_every_showtime_at_a_branch_directly(self):
+        shows = [dict(show(BASHUNDHARA, time="19:30"), id="late"),
+                 dict(show(BASHUNDHARA, time="11:45"), id="early")]
+        events = find_events(movie(), shows, VENUES, TODAY,
+                             show_url=lambda sid: f"https://x.test/shows/{sid}/seats")
         _, body = render(events, "Doomsday", "https://x.test/m")
-        self.assertIn("Pick seats & pay: https://x.test/shows/early/seats", body)
+        # Each showtime gets its own direct booking link, soonest first.
+        self.assertIn("Book Fri 18 Dec 11:45 3D", body)
+        self.assertIn("https://x.test/shows/early/seats", body)
+        self.assertIn("Book Fri 18 Dec 19:30 3D", body)
+        self.assertIn("https://x.test/shows/late/seats", body)
+        self.assertLess(body.index("early/seats"), body.index("late/seats"))
+
+    def test_render_keeps_the_single_link_when_only_one_showtime(self):
+        events = find_events(movie(), [dict(show(BASHUNDHARA), id="only")], VENUES, TODAY,
+                             show_url=lambda sid: f"https://x.test/shows/{sid}/seats")
+        _, body = render(events, "Doomsday", "https://x.test/m")
+        self.assertIn("Pick seats & pay: https://x.test/shows/only/seats", body)
 
 
 class AlertTests(unittest.TestCase):
@@ -329,6 +346,34 @@ class BotTests(unittest.TestCase):
         events = find_events(movie(), [show(BASHUNDHARA, available=12, total=248)], VENUES, TODAY)
         _, body = render(events, "Doomsday", "https://x.test/m")
         self.assertIn("12 of 248 seats left", body)
+
+    def test_detail_offers_a_direct_book_link_when_only_one_showtime(self):
+        feed = FakeFeed()
+        feed.add(movie("dune", title="Dune", now_showing=True),
+                 [dict(show(BASHUNDHARA), id="only-show")])
+        _, bot = make_tracker(feed)
+        bot.taps(55, "m:dune")
+        card = bot.to("55")[-1]
+        self.assertIn("Book — Bashundhara City Shopping Mall"
+                      "(https://starcineplex.com/shows/only-show/seats)", card)
+        self.assertNotIn("All showtimes", card)      # one showtime: no extra list needed
+
+    def test_detail_offers_all_showtimes_when_a_branch_has_several(self):
+        feed = FakeFeed()
+        feed.add(movie("dune", title="Dune", now_showing=True), [
+            dict(show(BASHUNDHARA, time="11:45"), id="early"),
+            dict(show(BASHUNDHARA, time="19:30"), id="late"),
+        ])
+        _, bot = make_tracker(feed)
+        bot.taps(55, "m:dune")
+        card = bot.to("55")[-1]
+        self.assertIn("All showtimes — Bashundhara City Shopping Mall", card)
+        self.assertNotIn("Book — Bashundhara", card)  # several times: no single shortcut
+        bot.taps(55, "times:dune:0")
+        times = bot.to("55")[-1]
+        self.assertIn("https://starcineplex.com/shows/early/seats", times)
+        self.assertIn("https://starcineplex.com/shows/late/seats", times)
+        self.assertLess(times.index("early/seats"), times.index("late/seats"))
 
     def test_seat_map_is_read_only_and_links_to_the_site_by_default(self):
         feed = FakeFeed()

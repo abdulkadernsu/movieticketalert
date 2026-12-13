@@ -26,6 +26,28 @@ class Event:
     show_id: str = ""        # id of that soonest show, for the read-only seat map
     seats_left: int | None = None    # seats free at that soonest show
     seats_total: int | None = None
+    showtimes: list["Showtime"] = field(default_factory=list)  # every open date/time here
+
+
+@dataclass
+class Showtime:
+    """One bookable date and time at one branch, with its own direct booking link."""
+    date: str
+    time: str
+    format: str = ""
+    show_id: str = ""
+    book_url: str = ""               # the official seat page for exactly this showtime
+    seats_left: int | None = None
+    seats_total: int | None = None
+
+    @property
+    def label(self) -> str:
+        day = _parse_date(self.date)
+        when = day.strftime("%a %d %b") if day else self.date
+        bits = [when, self.time]
+        if self.format:
+            bits.append(self.format)
+        return " ".join(bits)
 
 
 def text_of(value) -> str:
@@ -144,12 +166,24 @@ def find_events(movie: dict, shows: list[dict], venue_names: dict[str, str], tod
             book_url = ""
             if kind == "selling" and show_url is not None and show_id:
                 book_url = show_url(show_id)
+            showtimes: list[Showtime] = []
+            if kind == "selling":
+                for show in sorted(venue_shows, key=_show_sort_key):
+                    sid = str(show.get("id") or "")
+                    showtimes.append(Showtime(
+                        date=str(show.get("date") or ""), time=str(show.get("time") or "?"),
+                        format=str(show.get("format") or ""), show_id=sid,
+                        book_url=show_url(sid) if show_url is not None and sid else "",
+                        seats_left=_int(show.get("availableSeats")),
+                        seats_total=_int(show.get("totalSeats")),
+                    ))
             events.append(Event(
                 key=f"{kind}:{venue_id}", kind=kind, venue=name,
                 primary=bool(primary_keyword) and primary_keyword in name.lower(),
                 lines=_show_lines(venue_shows), book_url=book_url, show_id=show_id,
                 seats_left=_int(soonest.get("availableSeats")),
                 seats_total=_int(soonest.get("totalSeats")),
+                showtimes=showtimes,
             ))
 
     if movie.get("isNowShowing") is True or str(movie.get("releaseClassification")) == "Released":
@@ -210,7 +244,16 @@ def render(events: list[Event], title: str, url: str, summary: str = "",
                 seats = f"  —  {event.seats_left} of {event.seats_total} seats left"
             body.append(f"{'★ ' if event.primary else '• '}{event.venue}{seats}")
             body.extend(f"    {line}" for line in event.lines)
-            if event.book_url:
+            if kind == "selling" and len(event.showtimes) > 1:
+                cap = 6
+                for st in event.showtimes[:cap]:
+                    bit = f" ({st.seats_left}/{st.seats_total})" \
+                        if st.seats_left is not None and st.seats_total else ""
+                    body.append(f"    Book {st.label}{bit}: {st.book_url}")
+                if len(event.showtimes) > cap:
+                    body.append(f"    ...and {len(event.showtimes) - cap} more "
+                                "showtimes — see /movies in the bot for all of them.")
+            elif event.book_url:
                 body.append(f"    Pick seats & pay: {event.book_url}")
         body.append("")
     if "released" in kinds:
