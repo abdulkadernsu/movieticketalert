@@ -1,4 +1,9 @@
 {
+  "heartbeat": "2026-12-13",
   "release_date": "2026-12-18",
-  "sent": {}
+  "sent": {
+    "started": [
+      "telegram"
+    ]
+  }
 }
