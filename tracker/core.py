@@ -1,17 +1,18 @@
-"""One check of the feed: detect what is new, send it, remember it was sent."""
+"""Each cycle: for every watched film, detect what's new and alert its subscribers."""
 from __future__ import annotations
 
 import time
 from datetime import date, datetime, timedelta
 
 from .config import Config
-from .detect import Event, find_events, render, summary_line, text_of
+from .detect import find_events, render, summary_line, text_of
+from .notify import seal, unseal
 
 FEED_DOWN_WARNING_SECONDS = 300
-# Alerts every subscriber gets. Everything else (running, finished, daily check-in,
-# feed warnings) is housekeeping and goes to the owner only.
+# The alert kinds a subscriber gets. Everything else is owner-only housekeeping.
 PUBLIC_KINDS = ("selling", "listed", "released", "date")
-STOP_DAYS_AFTER_RELEASE = 2
+# Stop watching a film this many days after its release date.
+DROP_DAYS_AFTER_RELEASE = 2
 
 
 class Tracker:
@@ -21,155 +22,219 @@ class Tracker:
         self.channels = channels
         self.store = store
         self.log = log
-        # The channel that can also receive messages (people pressing Start), if any.
         self.bot = next((c for c in channels if hasattr(c, "poll_updates")), None)
         self.state: dict = {}
+        self.notified: dict[str, dict[str, list[str]]] = {}   # slug -> event key -> chat ids
         self.venues: dict[str, str] = {}
-        self.done = False
+        self.done = False                                     # kept for the entry point
         self.last_summary = ""
-        self._retry_at: dict[str, float] = {}
-        self._failures: dict[str, int] = {}
+        self._announced = False
+        self._send_blocked_until: datetime | None = None
         self._feed_down_since: datetime | None = None
         self._warned_down = False
+        self._bot_errors = 0
+
+    # ---- state ----
+    @property
+    def _key(self) -> str:
+        return self.cfg.telegram_token
 
     def load_state(self) -> None:
         try:
             self.state = self.store.load()
         except Exception as error:  # noqa: BLE001
-            # Better to risk one repeated alert than to miss the release.
             self.log(f"Could not read saved state ({type(error).__name__}); starting fresh.")
             self.state = {}
-        self.state.setdefault("sent", {})
-        self.done = bool(self.state.get("done"))
-        if self.bot:
-            self.bot.load_subscribers(self.state.get("subscribers"))
-            self.log(f"Subscribers: {len(self.bot.subscribers)}")
+        self.state.setdefault("release_dates", {})
+        private = self._read_private()
+        self.notified = private.get("notified", {})
+        if self.bot is not None:
+            self.bot.set_subs(private.get("subscriptions", {}))
+            for owner in self.bot.owner_ids:
+                self.bot._subscribe(str(owner), self.cfg.default_slug)
+            self.log(f"Watching {len(self.bot.all_slugs())} films for "
+                     f"{len(self.bot.subs)} people.")
 
+    def _read_private(self) -> dict:
+        blob = self.state.get("private")
+        if not blob:
+            return {}
+        if self._key:
+            try:
+                return unseal(self._key, blob)
+            except Exception as error:  # noqa: BLE001  (e.g. the bot token was replaced)
+                self.log(f"Saved subscriptions could not be read ({type(error).__name__}); "
+                         "people will need to subscribe again.")
+                return {}
+        try:
+            return __import__("json").loads(blob)
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def _save(self) -> None:
+        if self.bot is not None:
+            private = {"subscriptions": self.bot.subs_plain(), "notified": self.notified}
+            self.state["private"] = seal(self._key, private) if self._key \
+                else __import__("json").dumps(private, sort_keys=True)
+            self.bot.changed = False
+        try:
+            self.store.save(self.state)
+        except Exception as error:  # noqa: BLE001
+            self.log(f"Could not save state ({type(error).__name__}: {error}).")
+
+    # ---- which films to watch ----
     @property
     def interval(self) -> int:
-        """Check fast until booking has opened somewhere; after that the rush is over."""
-        if any(key.startswith("selling:") for key in self.state.get("sent", {})):
-            return max(self.cfg.poll_seconds, self.cfg.slow_poll_seconds)
         return self.cfg.poll_seconds
 
-    def poll(self, now: datetime) -> None:
+    def _watch_slugs(self, today: date) -> list[str]:
+        wanted = set(self.bot.all_slugs()) if self.bot else set()
+        wanted.add(self.cfg.default_slug)
+        releases = dict(self.state.get("release_dates", {}))
         try:
-            movie = self.feed.movie(self.cfg.movie_slug)
-            shows = self.feed.shows(movie["id"])
-        except Exception as error:  # noqa: BLE001  (site down, timeout, bad JSON...)
-            self._feed_failed(now, error)
-            return
-        if self._feed_down_since is not None:
-            self.log("Feed is reachable again.")
-        self._feed_down_since = None
-        self._warned_down = False
+            for mv in self.feed.catalog():
+                if mv.get("slug") and mv.get("releaseDate"):
+                    releases.setdefault(mv["slug"], str(mv["releaseDate"])[:10])
+        except Exception:  # noqa: BLE001
+            pass
 
+        def expired(slug: str) -> bool:
+            try:
+                return today > date.fromisoformat(releases[slug]) + timedelta(days=DROP_DAYS_AFTER_RELEASE)
+            except (KeyError, ValueError):
+                return False
+
+        live = [s for s in wanted if not expired(s)]
+        # Nearest release first, so the cap keeps the most imminent films.
+        live.sort(key=lambda s: releases.get(s, "9999-99-99"))
+        return live[: self.cfg.max_movies]
+
+    # ---- one cycle ----
+    def poll(self, now: datetime) -> None:
+        today = now.date()
+        # Refresh the catalogue so the bot's browse lists stay current (cached in Feed).
+        try:
+            self.feed.catalog()
+        except Exception:  # noqa: BLE001
+            pass
         if not self.venues:
             try:
                 self.venues = self.feed.venues()
+            except Exception:  # noqa: BLE001
+                pass
+
+        slugs = self._watch_slugs(today)
+        fetched = 0
+        watching_open = 0
+        for slug in slugs:
+            try:
+                movie = self.feed.movie(slug)
+                shows = self.feed.shows(movie["id"])
             except Exception as error:  # noqa: BLE001
-                self.log(f"Branch names unavailable for now ({type(error).__name__}).")
-
-        today = now.date()
-        release = str(movie.get("releaseDate") or "")[:10]
-        if release and not self.state.get("release_date"):
-            self.state["release_date"] = release
-            self._save()
-
-        events = find_events(movie, shows, self.venues, today, self.cfg.primary_venue,
-                             self.state.get("release_date"))
-        finished = self._is_finished(release, today)
-        if finished:
-            events.append(Event(key="finished", kind="finished"))
-        events.append(Event(key="started", kind="started"))
-
-        title = text_of(movie.get("title")) or self.cfg.movie_slug
-        self.last_summary = summary_line(movie, shows, today)
-        if self.bot:
-            self.bot.title, self.bot.status, self.bot.url = title, self.last_summary, self.cfg.movie_url
-        self._deliver(events, title, now)
-        self._heartbeat(title, now)
-
-        if finished:
-            self.done = True
-            self.state["done"] = True
-            self._save()
-
-    @staticmethod
-    def _is_finished(release: str, today: date) -> bool:
-        try:
-            return today > date.fromisoformat(release) + timedelta(days=STOP_DAYS_AFTER_RELEASE)
-        except ValueError:
-            return False
-
-    def _deliver(self, events: list[Event], title: str, now: datetime) -> None:
-        sent = self.state["sent"]
-        for channel in self.channels:
-            if now.timestamp() < self._retry_at.get(channel.name, 0):
+                self.log(f"{slug}: could not read the feed ({type(error).__name__}).")
                 continue
-            pending = [e for e in events if channel.name not in sent.get(e.key, [])]
-            groups = (
-                (False, [e for e in pending if e.kind in PUBLIC_KINDS]),
-                (True, [e for e in pending if e.kind not in PUBLIC_KINDS]),
-            )
-            for owner_only, group in groups:
-                if not group:
-                    continue
-                subject, body = render(group, title, self.cfg.movie_url, self.last_summary, now)
-                try:
-                    channel.send(subject, body, silent=owner_only, owner_only=owner_only)
-                except Exception as error:  # noqa: BLE001
-                    count = self._failures.get(channel.name, 0) + 1
-                    self._failures[channel.name] = count
-                    wait = min(15 * 2 ** count, 600)
-                    self._retry_at[channel.name] = now.timestamp() + wait
-                    self.log(f"{channel.name} failed ({error}); retrying in {wait}s.")
-                    break
-                self._failures[channel.name] = 0
-                for event in group:
-                    sent.setdefault(event.key, []).append(channel.name)
-                if any(e.kind == "started" for e in group):
-                    self.state["heartbeat"] = now.date().isoformat()
-                self.log(f"Sent via {channel.name}: {', '.join(e.key for e in group)}")
-                self._save()
+            fetched += 1
+            if any(str(s.get("status") or "").lower() == "selling" for s in shows):
+                watching_open += 1
+            self._process(slug, movie, shows, today, now)
 
-    def _heartbeat(self, title: str, now: datetime) -> None:
-        """One quiet message a day, so silence never leaves you wondering if it died."""
+        if slugs and fetched == 0:
+            self._feed_failed(now)
+        else:
+            if self._feed_down_since is not None:
+                self.log("Feed is reachable again.")
+            self._feed_down_since, self._warned_down = None, False
+
+        self.last_summary = (f"Watching {len(slugs)} films for "
+                             f"{len(self.bot.subs) if self.bot else 0} people; "
+                             f"{watching_open} have tickets open.")
+        self._announce(now)
+        self._heartbeat(now)
+
+    def _process(self, slug, movie, shows, today, now) -> None:
+        release = str(movie.get("releaseDate") or "")[:10]
+        releases = self.state.get("release_dates", {})
+        baseline = releases.get(slug)
+        if release and not baseline:
+            releases[slug] = release
+            self._save()
+
+        events = [e for e in find_events(movie, shows, self.venues, today,
+                                         self.cfg.primary_venue, baseline)
+                  if e.kind in PUBLIC_KINDS]
+        if not events or self.bot is None:
+            return
+        if self._send_blocked_until is not None and now < self._send_blocked_until:
+            return
+
+        title = text_of(movie.get("title")) or slug
+        url = self.cfg.movie_url(slug)
+        summary = summary_line(movie, shows, today)
+        slug_log = self.notified.setdefault(slug, {})
+        # Everyone who asked for this film (the owner is auto-subscribed to the default one).
+        recipients = set(self.bot.subscribers_for(slug))
+
+        changed = False
+        for chat in sorted(recipients):
+            pending = [e for e in events if chat not in slug_log.get(e.key, [])]
+            if not pending:
+                continue
+            subject, body = render(pending, title, url, summary, now)
+            try:
+                delivered = self.bot.send_to([chat], subject, body, silent=False)
+            except Exception as error:  # noqa: BLE001  (Telegram unreachable)
+                self._send_blocked_until = now + timedelta(seconds=60)
+                self.log(f"Telegram unavailable ({error}); pausing sends for 60s.")
+                break
+            if delivered:
+                for event in pending:
+                    slug_log.setdefault(event.key, []).append(chat)
+                changed = True
+                self.log(f"Alerted {slug}: {', '.join(e.key for e in pending)}")
+        if changed:
+            self._save()
+
+    # ---- owner-only messages ----
+    def _owner_send(self, subject: str, body: str) -> None:
+        if self.bot is None:
+            return
+        try:
+            self.bot.send_to(list(self.bot.owner_ids), subject, body, silent=True)
+        except Exception as error:  # noqa: BLE001
+            self.log(f"Owner message failed ({error}).")
+
+    def _announce(self, now: datetime) -> None:
+        if self._announced:
+            return
+        self._announced = True
+        self._owner_send("✅ Tracker is running",
+                         f"{self.last_summary}\nBrowse and manage alerts with /start.\n"
+                         f"Checked {now.strftime('%d %b %Y %H:%M:%S')} Dhaka time.")
+
+    def _heartbeat(self, now: datetime) -> None:
         today = now.date().isoformat()
-        if (not self.cfg.heartbeat or not self.channels or now.hour < 9
-                or self.state.get("heartbeat") == today):
+        if not self.cfg.heartbeat or now.hour < 9 or self.state.get("heartbeat") == today:
             return
         self.state["heartbeat"] = today
         self._save()
-        body = (f"{self.last_summary}\nChecking every {self.interval} seconds.\n"
-                f"Checked {now.strftime('%d %b %Y %H:%M:%S')} Dhaka time.")
-        try:
-            self.channels[0].send(f"\U0001F493 Still watching: {title}", body,
-                                  silent=True, owner_only=True)
-        except Exception as error:  # noqa: BLE001
-            self.log(f"Daily check-in failed ({error}).")
+        self._owner_send("💓 Still watching",
+                         f"{self.last_summary}\nChecking every {self.interval} seconds.\n"
+                         f"Checked {now.strftime('%d %b %Y %H:%M:%S')} Dhaka time.")
 
-    def _feed_failed(self, now: datetime, error: Exception) -> None:
-        self.log(f"Feed check failed: {type(error).__name__}: {error}")
+    def _feed_failed(self, now: datetime) -> None:
         if self._feed_down_since is None:
             self._feed_down_since = now
         down_for = (now - self._feed_down_since).total_seconds()
+        self.log(f"Feed unreachable for {int(down_for)}s.")
         if down_for < FEED_DOWN_WARNING_SECONDS or self._warned_down:
             return
         self._warned_down = True
-        for channel in self.channels:
-            try:
-                channel.send(
-                    "⚠️ Tracker cannot reach Star Cineplex",
-                    f"The data feed has failed for {int(down_for // 60)} minutes "
-                    f"({type(error).__name__}). The tracker keeps retrying, but until it "
-                    f"recovers you will not be alerted. Check the site yourself:\n"
-                    f"{self.cfg.movie_url}", owner_only=True)
-            except Exception as send_error:  # noqa: BLE001
-                self.log(f"{channel.name} failed ({send_error}).")
+        self._owner_send("⚠️ Tracker cannot reach Star Cineplex",
+                         f"The data feed has failed for {int(down_for // 60)} minutes. "
+                         "The tracker keeps retrying, but until it recovers nobody is alerted.")
 
+    # ---- idle loop: answer the bot while waiting ----
     def idle(self, seconds: float) -> None:
-        """Wait until the next check. While waiting, answer people who message the bot."""
         end = time.monotonic() + seconds
         while True:
             remaining = end - time.monotonic()
@@ -179,26 +244,15 @@ class Tracker:
                 time.sleep(remaining)
                 return
             try:
-                # Long poll: returns at once when someone writes, so replies are instant.
                 self.bot.poll_updates(timeout=int(min(remaining, 25)))
                 self._bot_errors = 0
                 if self.bot.changed:
                     self._save()
             except Exception as error:  # noqa: BLE001
-                self._bot_errors = getattr(self, "_bot_errors", 0) + 1
+                self._bot_errors += 1
                 if self._bot_errors in (1, 20) or self._bot_errors % 200 == 0:
                     self.log(f"Could not read bot messages ({error}).")
                 time.sleep(min(max(end - time.monotonic(), 0), 5))
             if remaining < 1:
                 time.sleep(max(end - time.monotonic(), 0))
                 return
-
-    def _save(self) -> None:
-        if self.bot and self.bot.changed:
-            self.state["subscribers"] = self.bot.export_subscribers()
-            self.bot.changed = False
-            self.log(f"Subscribers: {len(self.bot.subscribers)}")
-        try:
-            self.store.save(self.state)
-        except Exception as error:  # noqa: BLE001
-            self.log(f"Could not save state ({type(error).__name__}: {error}).")

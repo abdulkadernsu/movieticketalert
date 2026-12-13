@@ -1,45 +1,49 @@
 # movieticketalert
 
-A Telegram bot that messages you the moment tickets for **Avengers: Doomsday** open at
-[Star Cineplex](https://starcineplex.com/). Anyone can subscribe by opening the bot and
-pressing **Start**. It runs for free on GitHub Actions, so your PC and phone can be off.
+A Telegram bot for [Star Cineplex](https://starcineplex.com/). Browse every film, tap the
+ones you care about, and the bot messages you the moment their tickets open. Anyone can use
+it: they open the bot, press **Start**, and pick their films. It runs for free on GitHub
+Actions, so your PC and phone can be off.
+
+## Using the bot
+
+Open the bot and press **Start**. You'll see a menu:
+
+- **🔜 Coming soon** / **🎞 Now showing** — browse the full list; tap a film to open it.
+- On a film: **🔔 Alert me** to track it, **🎟 Book now** if tickets are already open.
+- **🔔 My alerts** — the films you track; tap one to stop tracking it.
+
+Commands: `/start` menu · `/movies` the list · `/alerts` your films · `/stop` cancel all.
+
+Each film's alert goes only to the people who asked for it, lists each branch (Bashundhara
+City first) with dates and times, and links to the official booking page. An alert is sent
+once per person per branch, so you never get the same one twice — even across restarts.
 
 ## How it works
 
-starcineplex.com fills its pages from a public data feed. The tracker reads that same feed
-every 15 seconds and looks at two things:
+starcineplex.com fills its pages from a public data feed. The bot reads that same feed
+every 15 seconds for the films people are tracking, and detects three things per film:
 
-- **the film's shows at each branch.** A show with status `Selling` on a future date means
-  booking is open. That triggers the loud alert, with Bashundhara City listed first.
-- **the film's own record.** You also hear about it if showtimes are listed before booking
-  opens, if the film flips to "now showing", or if the release date moves.
+- a show with status `Selling` on a future date → **tickets are open** (the loud alert);
+- showtimes listed before booking opens, or the film flipping to "now showing";
+- the release date moving.
 
-Each alert is sent once per branch. What was already sent is saved in `state.json` on the
-`tracker-state` branch, so restarts never repeat an alert. Once a day you get one silent
-"still watching" message, and a warning if the feed has been unreachable for 5 minutes.
-Two days after the release date the tracker switches itself off.
+The owner also gets one quiet daily check-in and a warning if the feed is unreachable for
+5 minutes. A film stops being watched two days after its release date. However many people
+subscribe, the site is still checked just once every 15 seconds.
 
 **How fast is it?** Normally within about 15 seconds of booking opening. Roughly every
 5.5 hours one GitHub run hands over to the next, which can add up to a minute.
 
-## Sharing the bot
+## Sharing it
 
-Give people the bot's link (`t.me/<your bot's username>`). They press **Start** and are
-subscribed; the bot replies straight away with the current status.
+Just give people the bot's link, `t.me/<your bot's username>`. There's nothing else to set
+up per person. The subscriber list is stored **encrypted** (the key comes from the bot
+token) because this repository is public, and chat ids are never written to the logs. If
+you ever replace the bot token, the saved list can no longer be read and people re-subscribe.
 
-| Command | What it does |
-|---|---|
-| `/start` | subscribe to the ticket alert |
-| `/status` | show whether booking is open right now |
-| `/stop` | unsubscribe |
-
-- Subscribers get the real alerts: booking open, showtimes listed, now showing, release
-  date changed. The daily check-in and technical warnings go to the owner only.
-- However many people subscribe, the site is still checked once every 15 seconds.
-- The subscriber list is saved **encrypted** (the key comes from the bot token), because
-  this repository is public. Chat ids are never written to the logs. If you ever replace
-  the bot token, the list can no longer be read and people must press Start again.
-- People who block the bot are removed automatically.
+> This is an unofficial personal tool. It reads public data and books nothing. Tell your
+> users alerts can be late or missed, and that they book through the official site themselves.
 
 ## Set up (once, about 5 minutes)
 
@@ -47,8 +51,8 @@ subscribed; the bot replies straight away with the current status.
 
 1. In Telegram, open **@BotFather**, send `/newbot`, follow the prompts, and copy the
    **bot token** it gives you.
-2. Open your new bot and press **Start** (a bot cannot message you until you do).
-3. Open **@userinfobot**, press Start, and copy your numeric **Id**. That is your chat id.
+2. Open your new bot and press **Start**.
+3. Open **@userinfobot**, press Start, and copy your numeric **Id** — that's the owner id.
 
 ### 2. Give the secrets to GitHub
 
@@ -60,15 +64,14 @@ secret**, and add:
 | `TELEGRAM_BOT_TOKEN` | the token from BotFather |
 | `TELEGRAM_CHAT_ID` | the owner's numeric id (several can be separated by commas) |
 
-Secrets are encrypted: they never appear in the code or in the logs.
+Secrets are encrypted: they never appear in the code or the logs.
 
 ### 3. Test it, then let it run
 
-1. **Actions > Doomsday ticket tracker > Run workflow**, tick **Send a test alert**, and
-   run. You should get a test message in Telegram within a minute.
-2. That's all. The tracker starts by itself within 10 minutes of the secrets being added
-   and sends a one-off "Tracker is running" message. To start it immediately, press
-   **Run workflow** again with nothing ticked.
+1. **Actions > Doomsday ticket tracker > Run workflow**, tick **Send a test alert**, run.
+   You should get a test message in Telegram within a minute.
+2. That's all. The tracker starts by itself within 10 minutes of the secrets being added.
+   To start it immediately, press **Run workflow** again with nothing ticked.
 
 ## Run it on your own PC instead (optional)
 
@@ -78,7 +81,7 @@ Needs Python 3.10 or newer and nothing else.
 copy .env.example .env        (then fill in .env)
 python -m tracker --dry-run --once     see what it sees, sends nothing
 python -m tracker --test-alert         send a test message
-python -m tracker                      watch until you stop it (Ctrl+C)
+python -m tracker                      run the bot until you stop it (Ctrl+C)
 ```
 
 Tests: `python -m unittest discover -s tests -v`
@@ -89,18 +92,19 @@ Optional repository **variables** (same Settings page, "Variables" tab):
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `MOVIE_SLUG` | `avengers-doomsday` | the last part of the film's page address |
+| `MOVIE_SLUG` | `avengers-doomsday` | the film the owner is always subscribed to |
 | `POLL_SECONDS` | `15` | seconds between checks (minimum 5) |
-| `PRIMARY_VENUE` | `bashundhara` | branch to list first |
+| `PRIMARY_VENUE` | `bashundhara` | branch listed first |
+| `MAX_MOVIES` | `25` | most films watched at once |
+| `ORGANIZER_SLUG` | `star-cineplex` | which cinema's catalogue to read |
 
 ## Stop it
 
 **Actions > Doomsday ticket tracker > "..." > Disable workflow**, and cancel the run in
-progress. It also stops by itself two days after the release date.
+progress.
 
 ## Good to know
 
-- This is an unofficial personal tool. It reads public data only and does not book anything.
-- If Star Cineplex changes its feed, the tracker warns you that it cannot read it.
-- GitHub Actions is free for public repositories. Scheduled runs can start late when
-  GitHub is busy.
+- It reads public data only and does not book anything.
+- If Star Cineplex changes its feed, the bot warns the owner that it cannot read it.
+- GitHub Actions is free for public repositories. Scheduled runs can start late when busy.

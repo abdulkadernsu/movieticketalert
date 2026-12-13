@@ -9,7 +9,7 @@ from datetime import datetime
 from .config import DHAKA, load_config
 from .core import Tracker
 from .feed import Feed
-from .notify import PrintChannel, build_channels
+from .notify import DryRunBot, build_channels
 from .state import FileStore, GitHub, GitHubStore, MemoryStore
 
 HANDOVER_SECONDS = 120   # queue the next GitHub run this long before the current one ends
@@ -50,14 +50,15 @@ def main(argv: list[str] | None = None) -> int:
             stream.reconfigure(encoding="utf-8", errors="replace")
 
     cfg = load_config()
-    channels = build_channels(cfg, log)
+    feed = Feed(cfg.api_base, cfg.organizer_slug)
+    channels = build_channels(cfg, feed, log)
 
     if args.test_alert:
         return send_test_alert(channels)
 
     github = GitHub(cfg) if cfg.on_github else None
     if args.dry_run:
-        channels, store = [PrintChannel()], MemoryStore()
+        channels, store = [DryRunBot(feed, cfg, log)], MemoryStore()
     elif not channels:
         # Exit cleanly: the scheduled watchdog starts the tracker once the secrets exist.
         print("::warning::Telegram is not configured yet. Add the TELEGRAM_BOT_TOKEN and "
@@ -67,17 +68,12 @@ def main(argv: list[str] | None = None) -> int:
     else:
         store = GitHubStore(github) if github else FileStore(cfg.state_file)
 
-    tracker = Tracker(cfg, Feed(cfg.api_base), channels, store, log)
+    tracker = Tracker(cfg, feed, channels, store, log)
     tracker.load_state()
-    if tracker.done:
-        log("The release date has passed and the tracker already finished. Nothing to do.")
-        _disable(github)
-        return 0
 
     if tracker.bot:
         tracker.bot.setup()
-    log(f"Watching '{cfg.movie_slug}' every {tracker.interval}s via "
-        f"{', '.join(c.name for c in channels)}.")
+    log(f"Watching every {tracker.interval}s via {', '.join(c.name for c in channels)}.")
     deadline = time.monotonic() + cfg.run_minutes * 60 if cfg.run_minutes > 0 else None
     handed_over = False
     next_status = 0.0
@@ -87,11 +83,6 @@ def main(argv: list[str] | None = None) -> int:
         if time.monotonic() >= next_status and tracker.last_summary:
             log(tracker.last_summary)
             next_status = time.monotonic() + STATUS_LOG_SECONDS
-        if tracker.done:
-            log("Release date has passed. Tracker finished.")
-            if not args.dry_run:
-                _disable(github)
-            return 0
         if args.once:
             return 0
 
@@ -111,16 +102,6 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             wait = min(wait, remaining)
         tracker.idle(max(wait, 1))
-
-
-def _disable(github: GitHub | None) -> None:
-    if github is None:
-        return
-    try:
-        github.disable_workflow()
-        log("Disabled the scheduled workflow.")
-    except Exception as error:  # noqa: BLE001
-        log(f"Could not disable the workflow ({type(error).__name__}); disable it by hand.")
 
 
 if __name__ == "__main__":

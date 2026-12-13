@@ -1,7 +1,8 @@
-"""The Telegram bot: sends alerts, and lets anyone subscribe by pressing Start.
+"""The Telegram bot: browse films, subscribe per film, and receive the alerts.
 
-Recipients are the owner (the TELEGRAM_CHAT_ID secret) plus everyone who sent /start.
-This file never prints a chat id: the workflow logs of a public repo are public.
+Each person keeps their own list of films. Alerts for a film go only to the people who
+subscribed to it; housekeeping (daily check-in, feed warnings) goes to the owner only.
+This file never prints a chat id: the logs of a public repository are public.
 """
 from __future__ import annotations
 
@@ -13,9 +14,14 @@ import os
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime
+
+from .config import DHAKA
+from .detect import SELLING, summary_line, text_of
 
 SEND_GAP_SECONDS = 0.05      # Telegram allows roughly 30 messages a second
 GONE_HINTS = ("blocked", "deactivated", "chat not found", "kicked", "not a member")
+MAX_BUTTONS = 30             # most films shown in one browse list
 
 
 class TelegramError(RuntimeError):
@@ -31,6 +37,10 @@ class TelegramError(RuntimeError):
         text = self.description.lower()
         return self.code == 403 or (self.code == 400 and any(h in text for h in GONE_HINTS))
 
+    @property
+    def transient(self) -> bool:
+        return self.code in (0, 429) or self.code >= 500
+
 
 # ---- keeping the subscriber list private -------------------------------------------
 # The list is saved in a public repository, so it is encrypted with a key derived from
@@ -39,8 +49,8 @@ class TelegramError(RuntimeError):
 
 def _keys(secret: str) -> tuple[bytes, bytes]:
     root = secret.encode("utf-8")
-    return (hmac.new(root, b"subscribers-encrypt", hashlib.sha256).digest(),
-            hmac.new(root, b"subscribers-mac", hashlib.sha256).digest())
+    return (hmac.new(root, b"state-encrypt", hashlib.sha256).digest(),
+            hmac.new(root, b"state-mac", hashlib.sha256).digest())
 
 
 def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
@@ -52,40 +62,86 @@ def _keystream(key: bytes, nonce: bytes, length: int) -> bytes:
     return bytes(out[:length])
 
 
-def seal(secret: str, values: list[str]) -> str:
+def seal(secret: str, value) -> str:
     enc_key, mac_key = _keys(secret)
-    plain = json.dumps(sorted(values)).encode("utf-8")
+    plain = json.dumps(value, sort_keys=True).encode("utf-8")
     nonce = os.urandom(16)
     cipher = bytes(a ^ b for a, b in zip(plain, _keystream(enc_key, nonce, len(plain))))
     tag = hmac.new(mac_key, nonce + cipher, hashlib.sha256).digest()
     return base64.b64encode(nonce + cipher + tag).decode("ascii")
 
 
-def unseal(secret: str, blob: str) -> list[str]:
+def unseal(secret: str, blob: str):
     enc_key, mac_key = _keys(secret)
     raw = base64.b64decode(blob)
     nonce, cipher, tag = raw[:16], raw[16:-32], raw[-32:]
     if not hmac.compare_digest(tag, hmac.new(mac_key, nonce + cipher, hashlib.sha256).digest()):
-        raise ValueError("subscriber list does not match this bot token")
+        raise ValueError("saved state does not match this bot token")
     plain = bytes(a ^ b for a, b in zip(cipher, _keystream(enc_key, nonce, len(cipher))))
-    return [str(v) for v in json.loads(plain.decode("utf-8"))]
+    return json.loads(plain.decode("utf-8"))
 
 
-# ---- the bot -------------------------------------------------------------------------
+# ---- helpers for reading the catalogue ----------------------------------------------
+
+def movie_status(movie: dict) -> str:
+    if movie.get("isNowShowing") is True or str(movie.get("releaseClassification")) == "Released":
+        return "Now showing"
+    release = str(movie.get("releaseDate") or "")[:10]
+    return f"Coming {release}" if release else "Coming soon"
+
+
+def is_now_showing(movie: dict) -> bool:
+    return movie.get("isNowShowing") is True or str(movie.get("releaseClassification")) == "Released"
+
+
+FOOTER = "Unofficial alert bot, not run by Star Cineplex. Alerts can be late or missed."
+
 
 class TelegramChannel:
     name = "telegram"
 
-    def __init__(self, token: str, owner_ids: list[str], log=print):
+    def __init__(self, token: str, owner_ids: list[str], feed=None, cfg=None, log=print):
         self.token = token
         self.owner_ids = [str(i) for i in owner_ids]
-        self.subscribers: set[str] = set()
-        self.changed = False          # subscriber list differs from what was last saved
-        self.title = "the film"
-        self.status = ""              # latest one-line status, set by the tracker
-        self.url = ""
+        self.feed = feed
+        self.cfg = cfg
         self.log = log
+        self.subs: dict[str, set[str]] = {}     # chat id -> set of movie slugs
+        self.changed = False
         self._offset: int | None = None
+
+    # -- subscriptions --
+    def set_subs(self, plain: dict) -> None:
+        self.subs = {str(chat): set(slugs) for chat, slugs in (plain or {}).items() if slugs}
+
+    def subs_plain(self) -> dict:
+        return {chat: sorted(slugs) for chat, slugs in self.subs.items() if slugs}
+
+    def subscribers_for(self, slug: str) -> set[str]:
+        return {chat for chat, slugs in self.subs.items() if slug in slugs}
+
+    def all_slugs(self) -> set[str]:
+        out: set[str] = set()
+        for slugs in self.subs.values():
+            out |= slugs
+        return out
+
+    def _subscribe(self, chat: str, slug: str) -> None:
+        if slug not in self.subs.get(chat, set()):
+            self.subs.setdefault(chat, set()).add(slug)
+            self.changed = True
+
+    def _unsubscribe(self, chat: str, slug: str) -> None:
+        if slug in self.subs.get(chat, set()):
+            self.subs[chat].discard(slug)
+            if not self.subs[chat]:
+                del self.subs[chat]
+            self.changed = True
+
+    def drop(self, chat: str) -> None:
+        if chat in self.subs:
+            del self.subs[chat]
+            self.changed = True
 
     # -- low level --
     def _call(self, method: str, payload: dict, timeout: float = 15):
@@ -97,7 +153,6 @@ class TelegramChannel:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 return json.loads(response.read().decode("utf-8")).get("result")
         except urllib.error.HTTPError as error:
-            # Never echo the request URL: it contains the bot token.
             try:
                 info = json.loads(error.read().decode("utf-8"))
             except Exception:  # noqa: BLE001
@@ -109,126 +164,245 @@ class TelegramChannel:
         except OSError as error:
             raise TelegramError(0, f"unreachable ({type(error).__name__})") from None
 
-    def _send_one(self, chat_id: str, text: str, silent: bool) -> None:
+    def _send_one(self, chat_id: str, text: str, silent: bool, keyboard=None,
+                  message_id=None) -> None:
         payload = {"chat_id": chat_id, "text": text[:3900],
                    "disable_web_page_preview": True, "disable_notification": silent}
+        if keyboard is not None:
+            payload["reply_markup"] = {"inline_keyboard": keyboard}
+        method = "sendMessage"
+        if message_id is not None:
+            payload["message_id"] = message_id
+            method = "editMessageText"
         try:
-            self._call("sendMessage", payload)
+            self._call(method, payload)
         except TelegramError as error:
-            if error.code != 429:
+            if method == "editMessageText" and error.code == 400:
+                payload.pop("message_id", None)
+                self._call("sendMessage", payload)       # message too old to edit: send fresh
+            elif error.code == 429:
+                time.sleep(min(error.retry_after or 1, 30))
+                self._call(method, payload)
+            else:
                 raise
-            time.sleep(min(error.retry_after or 1, 30))
-            self._call("sendMessage", payload)
 
-    # -- sending --
-    def send(self, subject: str, body: str, silent: bool = False,
-             owner_only: bool = False) -> None:
-        """Send to the owner, and to every subscriber unless owner_only.
+    # -- delivering alerts (recipients chosen by the tracker) --
+    def send_to(self, chat_ids: list[str], subject: str, body: str, silent: bool) -> list[str]:
+        """Return the chat ids that received the message. Drops people who blocked the bot.
 
-        Raises only if nobody could be reached, so one bad recipient never blocks the rest
-        and a retry never re-sends to people who already got the message.
+        Raises TelegramError only on a transport failure before anyone was reached, so the
+        caller can back off; a mid-way transport failure just leaves the rest for next time.
         """
-        recipients = list(self.owner_ids)
-        if not owner_only:
-            recipients += sorted(self.subscribers - set(self.owner_ids))
         text = f"{subject}\n\n{body}"
-        delivered, last_error = 0, None
-        for index, chat_id in enumerate(recipients):
+        delivered: list[str] = []
+        for index, chat_id in enumerate(chat_ids):
             if index:
                 time.sleep(SEND_GAP_SECONDS)
             try:
                 self._send_one(chat_id, text, silent)
-                delivered += 1
+                delivered.append(chat_id)
             except TelegramError as error:
-                last_error = error
-                if error.recipient_gone and chat_id in self.subscribers:
-                    self.subscribers.discard(chat_id)
-                    self.changed = True
-        if recipients and not delivered:
-            raise RuntimeError(str(last_error))
-        if len(recipients) > 1:
-            self.log(f"Delivered to {delivered} of {len(recipients)} recipients.")
+                if error.recipient_gone:
+                    self.drop(chat_id)
+                    continue
+                if not delivered:
+                    raise
+                break
+        return delivered
 
-    # -- subscribing --
+    def send(self, subject: str, body: str, silent: bool = False, owner_only: bool = False):
+        """Convenience used by the owner-only paths and the test alert."""
+        return self.send_to(list(self.owner_ids), subject, body, silent)
+
+    # -- the conversation (browse and subscribe) --
     def setup(self) -> None:
-        """Show /start, /status and /stop in the bot's menu. Cosmetic, so failures are ignored."""
         try:
             self._call("setMyCommands", {"commands": [
-                {"command": "start", "description": "Get the ticket alert"},
-                {"command": "status", "description": "Is booking open yet?"},
-                {"command": "stop", "description": "Stop the alerts"},
+                {"command": "start", "description": "Browse films and set alerts"},
+                {"command": "movies", "description": "See all films"},
+                {"command": "alerts", "description": "Films you're tracking"},
+                {"command": "stop", "description": "Stop all alerts"},
             ]})
         except TelegramError:
             pass
 
-    def load_subscribers(self, blob: str | None) -> None:
-        if not blob:
-            return
-        try:
-            self.subscribers = set(unseal(self.token, blob))
-        except Exception as error:  # noqa: BLE001  (for example the bot token was replaced)
-            self.log(f"Saved subscriber list could not be read ({type(error).__name__}); "
-                     "people will need to press Start again.")
-
-    def export_subscribers(self) -> str:
-        return seal(self.token, list(self.subscribers))
-
     def poll_updates(self, timeout: int = 0) -> None:
-        """Handle messages people sent the bot. Waits up to `timeout` seconds for one."""
-        payload = {"timeout": int(timeout), "allowed_updates": ["message"]}
+        payload = {"timeout": int(timeout), "allowed_updates": ["message", "callback_query"]}
         if self._offset is not None:
             payload["offset"] = self._offset
         for update in self._call("getUpdates", payload, timeout=int(timeout) + 15) or []:
             self._offset = int(update["update_id"]) + 1
             try:
-                self._handle(update.get("message") or {})
+                if "callback_query" in update:
+                    self._on_callback(update["callback_query"])
+                elif "message" in update:
+                    self._on_message(update["message"])
             except TelegramError:
-                pass  # could not reply to this person; nothing else to do
+                pass
 
-    def _handle(self, message: dict) -> None:
-        chat_id = str((message.get("chat") or {}).get("id") or "")
+    def _catalog(self) -> list[dict]:
+        try:
+            return self.feed.catalog() if self.feed else []
+        except Exception as error:  # noqa: BLE001
+            self.log(f"Could not load the film list for the bot ({type(error).__name__}).")
+            return []
+
+    def _find(self, slug: str) -> dict | None:
+        return next((m for m in self._catalog() if m.get("slug") == slug), None)
+
+    def _on_message(self, message: dict) -> None:
+        chat = str((message.get("chat") or {}).get("id") or "")
         words = str(message.get("text") or "").strip().split()
-        if not chat_id or not words:
+        if not chat or not words:
             return
         command = words[0].split("@")[0].lower()
-        footer = "\n\nUnofficial bot, not run by Star Cineplex. Alerts can be late or missed."
-        status = f"\n\n{self.status}" if self.status else ""
-        link = f"\n{self.url}" if self.url else ""
-
-        if command == "/start":
-            if chat_id not in self.subscribers and chat_id not in self.owner_ids:
-                self.subscribers.add(chat_id)
-                self.changed = True
-            reply = (f"✅ You're subscribed. I'll message you the moment booking opens "
-                     f"for {self.title} at Star Cineplex.{status}{link}\n\n"
-                     f"/status to check now, /stop to unsubscribe.{footer}")
+        if command in ("/start", "/help"):
+            self._send_menu(chat)
+        elif command == "/movies":
+            self._send_list(chat, "cs")
+        elif command in ("/alerts", "/mine"):
+            self._send_mine(chat)
         elif command == "/stop":
-            if chat_id in self.subscribers:
-                self.subscribers.discard(chat_id)
-                self.changed = True
-            reply = "You're unsubscribed. Send /start any time to subscribe again."
-        elif command == "/status":
-            reply = f"{self.title}{status or ' - no status yet, try again in a minute.'}{link}"
+            had = chat in self.subs
+            self.drop(chat)
+            self._send_one(chat, "Stopped. You won't get any alerts.\n\nSend /start to set "
+                           "them up again." if had else "You had no alerts set.", silent=False)
         else:
-            reply = ("Send /start to get the ticket alert, /status to check now, "
-                     "or /stop to unsubscribe.")
-        self._send_one(chat_id, reply, silent=False)
+            self._send_menu(chat)
+
+    def _on_callback(self, query: dict) -> None:
+        data = str(query.get("data") or "")
+        message = query.get("message") or {}
+        chat = str((message.get("chat") or {}).get("id") or "")
+        message_id = message.get("message_id")
+        toast = ""
+        if not chat:
+            return
+        if data in ("home", "menu"):
+            self._send_menu(chat, message_id)
+        elif data in ("list:cs", "list:ns"):
+            self._send_list(chat, data.split(":")[1], message_id)
+        elif data == "mine":
+            self._send_mine(chat, message_id)
+        elif data.startswith("m:"):
+            self._send_detail(chat, data[2:], message_id)
+        elif data.startswith("sub:"):
+            self._subscribe(chat, data[4:])
+            toast = "🔔 Alert set"
+            self._send_detail(chat, data[4:], message_id)
+        elif data.startswith("uns:"):
+            self._unsubscribe(chat, data[4:])
+            toast = "🔕 Alert removed"
+            self._send_detail(chat, data[4:], message_id)
+        try:
+            self._call("answerCallbackQuery", {"callback_query_id": query.get("id"), "text": toast})
+        except TelegramError:
+            pass
+
+    # -- views --
+    def _send_menu(self, chat: str, message_id=None) -> None:
+        mine = len(self.subs.get(chat, set()))
+        text = ("🎬 *Star Cineplex ticket alerts*\n\n"
+                "Pick a film and I'll message you the moment its tickets open.\n\n"
+                f"{FOOTER}").replace("*", "")
+        keyboard = [
+            [{"text": "🔜 Coming soon", "callback_data": "list:cs"}],
+            [{"text": "🎞 Now showing", "callback_data": "list:ns"}],
+            [{"text": f"🔔 My alerts ({mine})" if mine else "🔔 My alerts", "callback_data": "mine"}],
+        ]
+        self._send_one(chat, text, silent=False, keyboard=keyboard, message_id=message_id)
+
+    def _send_list(self, chat: str, which: str, message_id=None) -> None:
+        catalog = self._catalog()
+        now_showing = which == "ns"
+        films = [m for m in catalog if is_now_showing(m) == now_showing]
+        heading = "🎞 Now showing" if now_showing else "🔜 Coming soon"
+        if not films:
+            text = f"{heading}\n\nNothing here right now."
+        else:
+            text = f"{heading}\n\nTap a film to set an alert."
+        rows = []
+        for movie in films[:MAX_BUTTONS]:
+            mark = "🔔 " if movie["slug"] in self.subs.get(chat, set()) else ""
+            label = f"{mark}{text_of(movie.get('title'))}"[:60]
+            rows.append([{"text": label, "callback_data": f"m:{movie['slug']}"[:64]}])
+        if len(films) > MAX_BUTTONS:
+            text += f"\n\n(Showing the first {MAX_BUTTONS} of {len(films)}.)"
+        rows.append([{"text": "⬅ Menu", "callback_data": "home"}])
+        self._send_one(chat, text, silent=False, keyboard=rows, message_id=message_id)
+
+    def _send_detail(self, chat: str, slug: str, message_id=None) -> None:
+        movie = self._find(slug)
+        if not movie:
+            self._send_one(chat, "That film is no longer listed.", silent=False,
+                           keyboard=[[{"text": "⬅ Menu", "callback_data": "home"}]],
+                           message_id=message_id)
+            return
+        title = text_of(movie.get("title")) or slug
+        subscribed = slug in self.subs.get(chat, set())
+        lines = [f"🎬 {title}", movie_status(movie)]
+        open_now = False
+        try:
+            shows = self.feed.shows(movie["id"]) if self.feed else []
+            lines.append(summary_line(movie, shows, datetime.now(DHAKA).date()))
+            open_now = any(str(s.get("status") or "").lower() in SELLING for s in shows)
+        except Exception:  # noqa: BLE001
+            pass
+        lines.append("")
+        lines.append("🔔 You'll be alerted when tickets open." if subscribed
+                     else "Not tracking this yet.")
+        keyboard = []
+        if subscribed:
+            keyboard.append([{"text": "🔕 Stop this alert", "callback_data": f"uns:{slug}"[:64]}])
+        else:
+            keyboard.append([{"text": "🔔 Alert me", "callback_data": f"sub:{slug}"[:64]}])
+        if open_now and self.cfg:
+            keyboard.append([{"text": "🎟 Book now", "url": self.cfg.movie_url(slug)}])
+        keyboard.append([{"text": "⬅ Back", "callback_data": "list:ns" if is_now_showing(movie) else "list:cs"}])
+        self._send_one(chat, "\n".join(lines), silent=False, keyboard=keyboard, message_id=message_id)
+
+    def _send_mine(self, chat: str, message_id=None) -> None:
+        slugs = sorted(self.subs.get(chat, set()))
+        if not slugs:
+            self._send_one(chat, "You're not tracking any films yet.", silent=False,
+                           keyboard=[[{"text": "🔜 Browse films", "callback_data": "list:cs"}],
+                                     [{"text": "⬅ Menu", "callback_data": "home"}]],
+                           message_id=message_id)
+            return
+        catalog = {m["slug"]: m for m in self._catalog()}
+        rows = []
+        for slug in slugs:
+            movie = catalog.get(slug)
+            title = text_of(movie.get("title")) if movie else slug
+            rows.append([{"text": f"🔔 {title}"[:60], "callback_data": f"m:{slug}"[:64]}])
+        rows.append([{"text": "🔜 Add more", "callback_data": "list:cs"},
+                     {"text": "⬅ Menu", "callback_data": "home"}])
+        self._send_one(chat, "🔔 Films you're tracking (tap to manage):", silent=False,
+                       keyboard=rows, message_id=message_id)
 
 
-class PrintChannel:
-    """Used by --dry-run: shows what would be sent instead of sending it."""
-    name = "print"
+class DryRunBot(TelegramChannel):
+    """Used by --dry-run: prints messages instead of sending them, and never fetches updates.
 
-    def send(self, subject: str, body: str, silent: bool = False,
-             owner_only: bool = False) -> None:
-        print("-" * 60)
-        print(subject + ("   [owner only]" if owner_only else ""))
-        print()
-        print(body)
-        print("-" * 60, flush=True)
+    It is a real bot, so the whole subscribe/alert path runs; only the network is replaced.
+    """
+
+    def __init__(self, feed=None, cfg=None, log=print):
+        owners = (cfg.telegram_chat_ids if cfg and cfg.telegram_chat_ids else ["you"])
+        token = (cfg.telegram_token if cfg and cfg.telegram_token else "dry:run")
+        super().__init__(token, owners, feed, cfg, log)
+
+    def _call(self, method, payload, timeout=15):
+        if method == "getUpdates":
+            return []
+        if method in ("sendMessage", "editMessageText"):
+            print("-" * 60)
+            print(payload.get("text", ""))
+            print("-" * 60, flush=True)
+        return True
 
 
-def build_channels(cfg, log=print) -> list:
+def build_channels(cfg, feed=None, log=print) -> list:
     if cfg.telegram_token and cfg.telegram_chat_ids:
-        return [TelegramChannel(cfg.telegram_token, cfg.telegram_chat_ids, log)]
+        return [TelegramChannel(cfg.telegram_token, cfg.telegram_chat_ids, feed, cfg, log)]
     return []

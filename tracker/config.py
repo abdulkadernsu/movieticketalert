@@ -38,12 +38,13 @@ def _list(name: str) -> list[str]:
 
 @dataclass(frozen=True)
 class Config:
-    movie_slug: str
+    default_slug: str          # the movie the owner is always subscribed to
+    organizer_slug: str        # which cinema's catalogue to read
     api_base: str
     site_base: str
     primary_venue: str
     poll_seconds: int
-    slow_poll_seconds: int
+    max_movies: int            # safety cap on how many movies are watched at once
     run_minutes: int
     heartbeat: bool
     telegram_token: str
@@ -56,9 +57,8 @@ class Config:
     workflow_file: str
     workflow_ref: str
 
-    @property
-    def movie_url(self) -> str:
-        return f"{self.site_base}/movies/{self.movie_slug}#showtimes"
+    def movie_url(self, slug: str) -> str:
+        return f"{self.site_base}/movies/{slug}#showtimes"
 
     @property
     def on_github(self) -> bool:
@@ -68,12 +68,13 @@ class Config:
 def load_config() -> Config:
     load_dotenv()
     return Config(
-        movie_slug=_env("MOVIE_SLUG", "avengers-doomsday"),
+        default_slug=_env("MOVIE_SLUG", "avengers-doomsday"),
+        organizer_slug=_env("ORGANIZER_SLUG", "star-cineplex"),
         api_base=_env("API_BASE", "https://api.kichole.com").rstrip("/"),
         site_base=_env("SITE_BASE", "https://starcineplex.com").rstrip("/"),
         primary_venue=_env("PRIMARY_VENUE", "bashundhara").lower(),
         poll_seconds=max(5, int(_env("POLL_SECONDS", "15"))),
-        slow_poll_seconds=max(5, int(_env("SLOW_POLL_SECONDS", "60"))),
+        max_movies=max(1, int(_env("MAX_MOVIES", "25"))),
         run_minutes=int(_env("RUN_MINUTES", "0")),
         heartbeat=_env("HEARTBEAT", "1") != "0",
         telegram_token=_env("TELEGRAM_BOT_TOKEN"),

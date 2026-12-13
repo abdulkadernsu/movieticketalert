@@ -31,6 +31,8 @@ env:
   MOVIE_SLUG: ${{ vars.MOVIE_SLUG }}
   POLL_SECONDS: ${{ vars.POLL_SECONDS }}
   PRIMARY_VENUE: ${{ vars.PRIMARY_VENUE }}
+  MAX_MOVIES: ${{ vars.MAX_MOVIES }}
+  ORGANIZER_SLUG: ${{ vars.ORGANIZER_SLUG }}
 
 jobs:
   test-alert:
