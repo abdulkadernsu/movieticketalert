@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       test_alert:
-        description: "Send a test alert to Telegram/email and stop"
+        description: "Send a test alert to Telegram and stop"
         type: boolean
         default: false
       chained:
@@ -28,11 +28,6 @@ permissions:
 env:
   TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
   TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-  SMTP_USER: ${{ secrets.SMTP_USER }}
-  SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-  EMAIL_TO: ${{ secrets.EMAIL_TO }}
-  SMTP_HOST: ${{ vars.SMTP_HOST }}
-  SMTP_PORT: ${{ vars.SMTP_PORT }}
   MOVIE_SLUG: ${{ vars.MOVIE_SLUG }}
   POLL_SECONDS: ${{ vars.POLL_SECONDS }}
   PRIMARY_VENUE: ${{ vars.PRIMARY_VENUE }}

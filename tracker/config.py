@@ -48,12 +48,6 @@ class Config:
     heartbeat: bool
     telegram_token: str
     telegram_chat_ids: list[str]
-    smtp_host: str
-    smtp_port: int
-    smtp_user: str
-    smtp_password: str
-    email_from: str
-    email_to: list[str]
     state_file: str
     state_branch: str
     github_token: str
@@ -73,7 +67,6 @@ class Config:
 
 def load_config() -> Config:
     load_dotenv()
-    smtp_user = _env("SMTP_USER")
     return Config(
         movie_slug=_env("MOVIE_SLUG", "avengers-doomsday"),
         api_base=_env("API_BASE", "https://api.kichole.com").rstrip("/"),
@@ -85,12 +78,6 @@ def load_config() -> Config:
         heartbeat=_env("HEARTBEAT", "1") != "0",
         telegram_token=_env("TELEGRAM_BOT_TOKEN"),
         telegram_chat_ids=_list("TELEGRAM_CHAT_ID"),
-        smtp_host=_env("SMTP_HOST", "smtp.gmail.com"),
-        smtp_port=int(_env("SMTP_PORT", "587")),
-        smtp_user=smtp_user,
-        smtp_password=_env("SMTP_PASSWORD"),
-        email_from=_env("EMAIL_FROM", smtp_user),
-        email_to=_list("EMAIL_TO") or ([smtp_user] if smtp_user else []),
         state_file=_env("STATE_FILE", "state.json"),
         state_branch=_env("STATE_BRANCH", "tracker-state"),
         github_token=_env("GITHUB_TOKEN"),

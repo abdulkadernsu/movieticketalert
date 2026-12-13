@@ -22,7 +22,7 @@ def log(message: str) -> None:
 
 def send_test_alert(channels: list) -> int:
     if not channels:
-        log("No alert channel is configured. Set the Telegram and/or email settings first.")
+        log("Telegram is not configured. Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID first.")
         return 1
     failed = 0
     for channel in channels:
@@ -42,7 +42,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true",
                         help="print alerts instead of sending them; saves nothing")
     parser.add_argument("--test-alert", action="store_true",
-                        help="send a test message to every configured channel and exit")
+                        help="send a test message to Telegram and exit")
     args = parser.parse_args(argv)
 
     for stream in (sys.stdout, sys.stderr):
@@ -60,8 +60,9 @@ def main(argv: list[str] | None = None) -> int:
         channels, store = [PrintChannel()], MemoryStore()
     elif not channels:
         # Exit cleanly: the scheduled watchdog starts the tracker once the secrets exist.
-        print("::warning::No alert channel is configured yet. Add the Telegram and/or email "
-              "secrets (see README). The tracker is NOT watching until then.", flush=True)
+        print("::warning::Telegram is not configured yet. Add the TELEGRAM_BOT_TOKEN and "
+              "TELEGRAM_CHAT_ID secrets (see README). The tracker is NOT watching until then.",
+              flush=True)
         return 0
     else:
         store = GitHubStore(github) if github else FileStore(cfg.state_file)

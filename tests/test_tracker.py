@@ -142,18 +142,18 @@ class TrackerTests(unittest.TestCase):
 
     def test_failed_channel_is_retried_and_working_one_is_not_repeated(self):
         feed = FakeFeed(shows=[show()])
-        telegram, email = FakeChannel("telegram"), FakeChannel("email")
-        email.broken = True
-        tracker = make_tracker(feed, [telegram, email])
+        telegram, backup = FakeChannel("telegram"), FakeChannel("backup")
+        backup.broken = True
+        tracker = make_tracker(feed, [telegram, backup])
         tracker.poll(NOW)
         self.assertEqual(len(alerts(telegram)), 1)
-        self.assertEqual(email.sent, [])
+        self.assertEqual(backup.sent, [])
 
-        email.broken = False
+        backup.broken = False
         tracker.poll(NOW + timedelta(seconds=10))        # still inside the retry delay
-        self.assertEqual(email.sent, [])
+        self.assertEqual(backup.sent, [])
         tracker.poll(NOW + timedelta(minutes=11))
-        self.assertEqual(len(alerts(email)), 1)
+        self.assertEqual(len(alerts(backup)), 1)
         self.assertEqual(len(alerts(telegram)), 1)
 
     def test_feed_outage_sends_nothing_until_five_minutes_then_one_warning(self):

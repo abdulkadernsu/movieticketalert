@@ -1,6 +1,6 @@
 # movieticketalert
 
-Messages you on **Telegram** and **email** the moment tickets for **Avengers: Doomsday**
+Messages you on **Telegram** the moment tickets for **Avengers: Doomsday**
 open at [Star Cineplex](https://starcineplex.com/). It runs for free on GitHub Actions, so
 your PC and phone can be off.
 
@@ -22,7 +22,7 @@ Two days after the release date the tracker switches itself off.
 **How fast is it?** Normally within about 15 seconds of booking opening. Roughly every
 5.5 hours one GitHub run hands over to the next, which can add up to a minute.
 
-## Set up (once, about 10 minutes)
+## Set up (once, about 5 minutes)
 
 ### 1. Telegram
 
@@ -31,13 +31,7 @@ Two days after the release date the tracker switches itself off.
 2. Open your new bot and press **Start** (a bot cannot message you until you do).
 3. Open **@userinfobot**, press Start, and copy your numeric **Id**. That is your chat id.
 
-### 2. Email (Gmail)
-
-1. Turn on 2-Step Verification on your Google account.
-2. Create an **App Password** (Google Account > Security > App passwords) and copy the
-   16 characters. Never use your normal password.
-
-### 3. Give the secrets to GitHub
+### 2. Give the secrets to GitHub
 
 On GitHub open the repo, then **Settings > Secrets and variables > Actions > New repository
 secret**, and add:
@@ -45,18 +39,14 @@ secret**, and add:
 | Secret | Value |
 |---|---|
 | `TELEGRAM_BOT_TOKEN` | the token from BotFather |
-| `TELEGRAM_CHAT_ID` | your numeric id |
-| `SMTP_USER` | your Gmail address |
-| `SMTP_PASSWORD` | the 16-character app password |
-| `EMAIL_TO` | optional; where to send alerts (defaults to `SMTP_USER`) |
+| `TELEGRAM_CHAT_ID` | your numeric id (several ids can be separated by commas) |
 
-You can set up only Telegram or only email; the tracker uses whatever is there.
 Secrets are encrypted: they never appear in the code or in the logs.
 
-### 4. Test it, then let it run
+### 3. Test it, then let it run
 
 1. **Actions > Doomsday ticket tracker > Run workflow**, tick **Send a test alert**, and
-   run. You should get a test message on each channel within a minute.
+   run. You should get a test message in Telegram within a minute.
 2. That's all. The tracker starts by itself within 10 minutes of the secrets being added
    and sends a one-off "Tracker is running" message. To start it immediately, press
    **Run workflow** again with nothing ticked.
