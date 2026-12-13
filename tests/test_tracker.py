@@ -26,8 +26,10 @@ def movie(slug="doomsday", title="Avengers: Doomsday", now_showing=False, releas
             "releaseClassification": "Released" if now_showing else "ComingSoon"}
 
 
-def show(venue=BASHUNDHARA, status="Selling", day="2026-12-18", time="11:45", fmt="3D"):
-    return {"venueId": venue, "status": status, "date": day, "time": time, "format": fmt}
+def show(venue=BASHUNDHARA, status="Selling", day="2026-12-18", time="11:45", fmt="3D",
+         available=80, total=100):
+    return {"venueId": venue, "status": status, "date": day, "time": time, "format": fmt,
+            "availableSeats": available, "totalSeats": total}
 
 
 def keys(events):
@@ -294,15 +296,21 @@ class BotTests(unittest.TestCase):
     def test_detail_card_names_the_branches_with_a_button_each(self):
         feed = FakeFeed()
         feed.add(movie("dune", title="Dune", now_showing=True), [
-            dict(show(BASHUNDHARA), id="b1"), dict(show(SKS), id="s1")])
+            dict(show(BASHUNDHARA, available=37, total=248), id="b1"), dict(show(SKS), id="s1")])
         _, bot = make_tracker(feed)
         bot.taps(55, "m:dune")
         card = bot.to("55")[-1]
         self.assertIn("Bashundhara City Shopping Mall", card)   # branch named in the text
         self.assertIn("SKS Tower", card)
+        self.assertIn("37/248 seats", card)                     # available seats shown
         self.assertIn("Book — Bashundhara City Shopping Mall", card)  # per-branch button
         self.assertIn("/shows/b1/seats", card)
         self.assertLess(card.index("Bashundhara"), card.index("SKS"))  # primary first
+
+    def test_alert_shows_seats_left_per_branch(self):
+        events = find_events(movie(), [show(BASHUNDHARA, available=12, total=248)], VENUES, TODAY)
+        _, body = render(events, "Doomsday", "https://x.test/m")
+        self.assertIn("12 of 248 seats left", body)
 
     def test_detail_falls_back_to_text_without_a_poster(self):
         feed = FakeFeed(); feed.add(movie("dune", title="Dune", poster=""))

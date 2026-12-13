@@ -375,8 +375,13 @@ class TelegramChannel:
             lines.append("🎟 Showing now — booking open at:")
             for event in selling_events:
                 when = event.lines[0].split(": ", 1)[-1].split(",")[0] if event.lines else ""
-                lines.append(f"{'★ ' if event.primary else '• '}{event.venue}"
-                             + (f"  (next {when})" if when else ""))
+                bits = []
+                if when:
+                    bits.append(f"next {when}")
+                if event.seats_left is not None and event.seats_total:
+                    bits.append(f"{event.seats_left}/{event.seats_total} seats")
+                suffix = f"  ({' · '.join(bits)})" if bits else ""
+                lines.append(f"{'★ ' if event.primary else '• '}{event.venue}{suffix}")
         elif listed_events:
             lines.append("📅 Showtimes listed (booking not open yet) at:")
             for event in listed_events:

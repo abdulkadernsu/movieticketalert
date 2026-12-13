@@ -23,6 +23,8 @@ class Event:
     primary: bool = False
     lines: list[str] = field(default_factory=list)
     book_url: str = ""       # deep link to the seat page of this branch's soonest open show
+    seats_left: int | None = None    # seats free at that soonest show
+    seats_total: int | None = None
 
 
 def text_of(value) -> str:
@@ -57,6 +59,10 @@ def _show_lines(shows: list[dict], max_days: int = 4, max_times: int = 10) -> li
     if len(by_day) > max_days:
         lines.append(f"... and {len(by_day) - max_days} more days")
     return lines
+
+
+def _int(value) -> int | None:
+    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
 def _show_sort_key(show: dict) -> tuple[str, str]:
@@ -96,15 +102,16 @@ def find_events(movie: dict, shows: list[dict], venue_names: dict[str, str], tod
             if kind == "listed" and venue_id in selling:
                 continue  # the stronger "selling" alert covers this branch
             name = venue_names.get(venue_id) or f"Branch {venue_id[:8]}"
+            soonest = min(venue_shows, key=_show_sort_key)
             book_url = ""
-            if kind == "selling" and show_url is not None:
-                soonest = min(venue_shows, key=_show_sort_key)
-                if soonest.get("id"):
-                    book_url = show_url(str(soonest["id"]))
+            if kind == "selling" and show_url is not None and soonest.get("id"):
+                book_url = show_url(str(soonest["id"]))
             events.append(Event(
                 key=f"{kind}:{venue_id}", kind=kind, venue=name,
                 primary=bool(primary_keyword) and primary_keyword in name.lower(),
                 lines=_show_lines(venue_shows), book_url=book_url,
+                seats_left=_int(soonest.get("availableSeats")),
+                seats_total=_int(soonest.get("totalSeats")),
             ))
 
     if movie.get("isNowShowing") is True or str(movie.get("releaseClassification")) == "Released":
@@ -160,7 +167,10 @@ def render(events: list[Event], title: str, url: str, summary: str = "",
             continue
         body.append(heading)
         for event in group:
-            body.append(f"{'★ ' if event.primary else '• '}{event.venue}")
+            seats = ""
+            if kind == "selling" and event.seats_left is not None and event.seats_total:
+                seats = f"  —  {event.seats_left} of {event.seats_total} seats left"
+            body.append(f"{'★ ' if event.primary else '• '}{event.venue}{seats}")
             body.extend(f"    {line}" for line in event.lines)
             if event.book_url:
                 body.append(f"    Pick seats & pay: {event.book_url}")
