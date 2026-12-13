@@ -60,6 +60,10 @@ class Config:
     def movie_url(self, slug: str) -> str:
         return f"{self.site_base}/movies/{slug}#showtimes"
 
+    def show_url(self, show_id: str) -> str:
+        # The official seat-selection page for one showtime; it leads to checkout + payment.
+        return f"{self.site_base}/shows/{show_id}/seats"
+
     @property
     def on_github(self) -> bool:
         return bool(self.github_token and self.github_repo)

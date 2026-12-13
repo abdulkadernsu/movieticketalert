@@ -85,7 +85,7 @@ class FakeTelegram(TelegramChannel):
         if method in ("sendMessage", "editMessageText", "sendPhoto", "editMessageCaption"):
             if payload["chat_id"] in self.gone:
                 raise TelegramError(403, "Forbidden: bot was blocked by the user")
-            labels = [b.get("text", "") for row in
+            labels = [b.get("text", "") + (f"({b['url']})" if b.get("url") else "") for row in
                       (payload.get("reply_markup", {}).get("inline_keyboard", [])) for b in row]
             body = payload.get("text") or payload.get("caption") or ""
             photo = f" [photo:{payload['photo']}]" if payload.get("photo") else ""
@@ -144,7 +144,17 @@ class DetectTests(unittest.TestCase):
         events = find_events(movie(), [show(BASHUNDHARA)], VENUES, TODAY)
         subject, body = render(events, "Avengers: Doomsday", "https://x.test/m")
         self.assertIn("TICKETS OPEN: Avengers: Doomsday at Bashundhara City Shopping Mall", subject)
-        self.assertIn("Book now: https://x.test/m", body)
+        self.assertIn("All showtimes: https://x.test/m", body)
+
+    def test_selling_event_carries_the_seat_link_of_the_soonest_show(self):
+        shows = [dict(show(BASHUNDHARA, time="19:30"), id="late"),
+                 dict(show(BASHUNDHARA, time="11:45"), id="early")]
+        events = find_events(movie(), shows, VENUES, TODAY,
+                             show_url=lambda sid: f"https://x.test/shows/{sid}/seats")
+        selling = next(e for e in events if e.kind == "selling")
+        self.assertEqual(selling.book_url, "https://x.test/shows/early/seats")
+        _, body = render(events, "Doomsday", "https://x.test/m")
+        self.assertIn("Pick seats & pay: https://x.test/shows/early/seats", body)
 
 
 class AlertTests(unittest.TestCase):
@@ -266,6 +276,13 @@ class BotTests(unittest.TestCase):
         _, bot = make_tracker(feed)
         bot.taps(55, "m:dune")
         self.assertTrue(any("[photo:https://cdn.test/d.png]" in t for t in bot.to("55")))
+
+    def test_detail_card_links_straight_to_seat_selection_when_open(self):
+        feed = FakeFeed()
+        feed.add(movie("dune", title="Dune", now_showing=True), [dict(show(), id="show-9")])
+        _, bot = make_tracker(feed)
+        bot.taps(55, "m:dune")
+        self.assertTrue(any("/shows/show-9/seats" in t for t in bot.to("55")))
 
     def test_detail_falls_back_to_text_without_a_poster(self):
         feed = FakeFeed(); feed.add(movie("dune", title="Dune", poster=""))

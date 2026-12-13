@@ -10,14 +10,16 @@ Actions, so your PC and phone can be off.
 Open the bot and press **Start**. You'll see a menu:
 
 - **🔜 Coming soon** / **🎞 Now showing** — browse the full list; tap a film to open it.
-- On a film: **🔔 Alert me** to track it, **🎟 Book now** if tickets are already open.
+- On a film: **🔔 Alert me** to track it, **🎟 Pick seats & pay** if tickets are open.
 - **🔔 My alerts** — the films you track; tap one to stop tracking it.
 
 Commands: `/start` menu · `/movies` the list · `/alerts` your films · `/stop` cancel all.
 
 Each film's alert goes only to the people who asked for it, lists each branch (Bashundhara
-City first) with dates and times, and links to the official booking page. An alert is sent
-once per person per branch, so you never get the same one twice — even across restarts.
+City first) with dates and times, and gives each branch a **direct link to that showtime's
+seat-selection page** on the official site — one tap from the alert to picking seats and
+paying. You book and pay yourself on starcineplex.com; the bot never handles seats or money.
+An alert is sent once per person per branch, so you never get the same one twice.
 
 ## How it works
 

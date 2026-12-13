@@ -22,6 +22,7 @@ class Event:
     venue: str = ""
     primary: bool = False
     lines: list[str] = field(default_factory=list)
+    book_url: str = ""       # deep link to the seat page of this branch's soonest open show
 
 
 def text_of(value) -> str:
@@ -58,10 +59,27 @@ def _show_lines(shows: list[dict], max_days: int = 4, max_times: int = 10) -> li
     return lines
 
 
+def _show_sort_key(show: dict) -> tuple[str, str]:
+    return (str(show.get("date") or ""), str(show.get("time") or ""))
+
+
+def earliest_open_show(shows: list[dict], today: date) -> dict | None:
+    """The soonest show a customer can actually buy right now, or None."""
+    future_selling = [s for s in shows
+                      if str(s.get("status") or "").lower() in SELLING
+                      and (_parse_date(s.get("date")) or date.min) >= today]
+    return min(future_selling, key=_show_sort_key) if future_selling else None
+
+
 def find_events(movie: dict, shows: list[dict], venue_names: dict[str, str], today: date,
                 primary_keyword: str = "bashundhara",
-                baseline_release_date: str | None = None) -> list[Event]:
-    """Every alert-worthy fact that is true right now, most important first."""
+                baseline_release_date: str | None = None,
+                show_url=None) -> list[Event]:
+    """Every alert-worthy fact that is true right now, most important first.
+
+    show_url, if given, maps a show id to its official seat-selection link; the
+    selling event for each branch then carries a button straight to booking.
+    """
     selling: dict[str, list[dict]] = {}
     listed: dict[str, list[dict]] = {}
     for show in shows:
@@ -78,10 +96,15 @@ def find_events(movie: dict, shows: list[dict], venue_names: dict[str, str], tod
             if kind == "listed" and venue_id in selling:
                 continue  # the stronger "selling" alert covers this branch
             name = venue_names.get(venue_id) or f"Branch {venue_id[:8]}"
+            book_url = ""
+            if kind == "selling" and show_url is not None:
+                soonest = min(venue_shows, key=_show_sort_key)
+                if soonest.get("id"):
+                    book_url = show_url(str(soonest["id"]))
             events.append(Event(
                 key=f"{kind}:{venue_id}", kind=kind, venue=name,
                 primary=bool(primary_keyword) and primary_keyword in name.lower(),
-                lines=_show_lines(venue_shows),
+                lines=_show_lines(venue_shows), book_url=book_url,
             ))
 
     if movie.get("isNowShowing") is True or str(movie.get("releaseClassification")) == "Released":
@@ -139,6 +162,8 @@ def render(events: list[Event], title: str, url: str, summary: str = "",
         for event in group:
             body.append(f"{'★ ' if event.primary else '• '}{event.venue}")
             body.extend(f"    {line}" for line in event.lines)
+            if event.book_url:
+                body.append(f"    Pick seats & pay: {event.book_url}")
         body.append("")
     if "released" in kinds:
         body += ["The site now marks the film as showing.", ""]
@@ -151,7 +176,7 @@ def render(events: list[Event], title: str, url: str, summary: str = "",
         body += ["The tracker is running and this channel works. "
                  "You will get a message here the moment booking opens.", ""]
     if "selling" in kinds:
-        body.append(f"Book now: {url}")
+        body.append(f"All showtimes: {url}")
     else:
         body.append(f"Film page: {url}")
     if summary:

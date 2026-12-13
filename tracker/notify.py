@@ -17,7 +17,7 @@ import urllib.request
 from datetime import datetime
 
 from .config import DHAKA
-from .detect import SELLING, summary_line, text_of
+from .detect import earliest_open_show, summary_line, text_of
 
 SEND_GAP_SECONDS = 0.05      # Telegram allows roughly 30 messages a second
 GONE_HINTS = ("blocked", "deactivated", "chat not found", "kicked", "not a member")
@@ -343,11 +343,14 @@ class TelegramChannel:
         title = text_of(movie.get("title")) or slug
         subscribed = slug in self.subs.get(chat, set())
         lines = [f"🎬 {title}", movie_status(movie)]
-        open_now = False
+        book_url = ""
         try:
+            today = datetime.now(DHAKA).date()
             shows = self.feed.shows(movie["id"]) if self.feed else []
-            lines.append(summary_line(movie, shows, datetime.now(DHAKA).date()))
-            open_now = any(str(s.get("status") or "").lower() in SELLING for s in shows)
+            lines.append(summary_line(movie, shows, today))
+            soonest = earliest_open_show(shows, today)
+            if soonest and soonest.get("id") and self.cfg:
+                book_url = self.cfg.show_url(str(soonest["id"]))
         except Exception:  # noqa: BLE001
             pass
         lines.append("")
@@ -358,8 +361,8 @@ class TelegramChannel:
             keyboard.append([{"text": "🔕 Stop this alert", "callback_data": f"uns:{slug}"[:64]}])
         else:
             keyboard.append([{"text": "🔔 Alert me", "callback_data": f"sub:{slug}"[:64]}])
-        if open_now and self.cfg:
-            keyboard.append([{"text": "🎟 Book now", "url": self.cfg.movie_url(slug)}])
+        if book_url:
+            keyboard.append([{"text": "🎟 Pick seats & pay", "url": book_url}])
         keyboard.append([{"text": "⬅ Back",
                           "callback_data": "list:ns" if is_now_showing(movie) else "list:cs"}])
         caption = "\n".join(lines)[:1024]

@@ -160,7 +160,8 @@ class Tracker:
             self._save()
 
         events = [e for e in find_events(movie, shows, self.venues, today,
-                                         self.cfg.primary_venue, baseline)
+                                         self.cfg.primary_venue, baseline,
+                                         show_url=self.cfg.show_url)
                   if e.kind in PUBLIC_KINDS]
         if not events or self.bot is None:
             return
