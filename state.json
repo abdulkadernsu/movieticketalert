@@ -1,6 +1,10 @@
 {
   "heartbeat": "2026-12-13",
+  "private": "AOWVV3hbj5l4euh9hC02pPBVPf1lzMlCSjl33R6OMCuKkaLugXMdbrnDvKsf0MEroYvRq8wuiWNWYmSqZdv+tPiVoqaAQtAYAA7jNdL+zvVrV+QdbB6h8CIxpWv/Iys4p2k8skPuU92GQyvGSKmQLWAMiE0SYiM1",
   "release_date": "2026-12-18",
+  "release_dates": {
+    "avengers-doomsday": "2026-12-18"
+  },
   "sent": {
     "started": [
       "telegram"
