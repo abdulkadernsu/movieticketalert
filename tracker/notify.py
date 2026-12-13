@@ -247,6 +247,13 @@ class TelegramChannel:
             self.log(f"Could not load the film list for the bot ({type(error).__name__}).")
             return []
 
+    def _listing(self, kind: str) -> list[dict]:
+        try:
+            return self.feed.listing(kind) if self.feed else []
+        except Exception as error:  # noqa: BLE001
+            self.log(f"Could not load the {kind} list ({type(error).__name__}).")
+            return []
+
     def _find(self, slug: str) -> dict | None:
         return next((m for m in self._catalog() if m.get("slug") == slug), None)
 
@@ -313,9 +320,8 @@ class TelegramChannel:
         self._send_one(chat, text, silent=False, keyboard=keyboard, message_id=message_id)
 
     def _send_list(self, chat: str, which: str, message_id=None) -> None:
-        catalog = self._catalog()
         now_showing = which == "ns"
-        films = [m for m in catalog if is_now_showing(m) == now_showing]
+        films = self._listing("on-sale" if now_showing else "coming-soon")
         heading = "🎞 Now showing" if now_showing else "🔜 Coming soon"
         if not films:
             text = f"{heading}\n\nNothing here right now."

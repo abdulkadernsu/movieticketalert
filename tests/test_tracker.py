@@ -21,7 +21,8 @@ TOKEN = "123:TESTTOKEN"
 def movie(slug="doomsday", title="Avengers: Doomsday", now_showing=False, release="2026-12-18",
           poster="https://cdn.test/poster.png"):
     return {"id": f"id-{slug}", "slug": slug, "title": {"en": title},
-            "releaseDate": release, "isNowShowing": now_showing, "posterUrl": poster,
+            "releaseDate": release, "isNowShowing": now_showing, "isUpcoming": not now_showing,
+            "posterUrl": poster,
             "releaseClassification": "Released" if now_showing else "ComingSoon"}
 
 
@@ -47,10 +48,16 @@ class FakeFeed:
     def set_shows(self, slug, shows):
         self.shows_by_id[self.movies[slug]["id"]] = list(shows)
 
+    def listing(self, kind, force=False):
+        if self.fail:
+            raise TimeoutError("feed down")
+        flag = "isNowShowing" if kind == "on-sale" else "isUpcoming"
+        return [m for m in self.movies.values() if m.get(flag)]
+
     def catalog(self, force=False):
         if self.fail:
             raise TimeoutError("feed down")
-        return list(self.movies.values())
+        return self.listing("coming-soon") + self.listing("on-sale")
 
     def movie(self, slug):
         if self.fail:

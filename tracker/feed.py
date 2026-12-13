@@ -37,13 +37,15 @@ def _as_list(data) -> list:
 
 
 class Feed:
+    # The site's two curated lists. "on-sale" = now showing, "coming-soon" = upcoming.
+    LISTINGS = ("coming-soon", "on-sale")
+
     def __init__(self, api_base: str, organizer_slug: str = "star-cineplex",
                  catalog_ttl: float = 300):
         self.api_base = api_base
         self.organizer_slug = organizer_slug
         self.catalog_ttl = catalog_ttl
-        self._catalog: list[dict] = []
-        self._catalog_at = 0.0
+        self._cache: dict[str, tuple[list[dict], float]] = {}
 
     def movie(self, slug: str) -> dict:
         data = get_json(f"{self.api_base}/catalog/api/movies/{urllib.parse.quote(slug)}")
@@ -56,16 +58,27 @@ class Feed:
         return [s for s in _as_list(get_json(f"{self.api_base}/inventory/api/shows?{query}"))
                 if isinstance(s, dict)]
 
-    def catalog(self, force: bool = False) -> list[dict]:
-        """Every film at this cinema. Cached, because browsing the bot asks for it often."""
-        if not force and self._catalog and (time.monotonic() - self._catalog_at) < self.catalog_ttl:
-            return self._catalog
-        query = urllib.parse.urlencode({"organizerSlug": self.organizer_slug})
+    def listing(self, kind: str, force: bool = False) -> list[dict]:
+        """One of the site's curated lists: "on-sale" (now showing) or "coming-soon".
+
+        This is what the official site itself shows, so old films that are no longer
+        screening never appear. Cached, because the bot's browse asks for it often.
+        """
+        hit = self._cache.get(kind)
+        if not force and hit and (time.monotonic() - hit[1]) < self.catalog_ttl:
+            return hit[0]
+        query = urllib.parse.urlencode({"organizerSlug": self.organizer_slug, "listing": kind})
         movies = [m for m in _as_list(get_json(f"{self.api_base}/catalog/api/movies?{query}"))
                   if isinstance(m, dict) and m.get("slug")]
-        movies.sort(key=lambda m: (str(m.get("releaseDate") or "9999"), text_of(m.get("title"))))
-        self._catalog, self._catalog_at = movies, time.monotonic()
+        # Coming soon: soonest first. Now showing: newest first.
+        movies.sort(key=lambda m: str(m.get("releaseDate") or "9999"),
+                    reverse=(kind == "on-sale"))
+        self._cache[kind] = (movies, time.monotonic())
         return movies
+
+    def catalog(self, force: bool = False) -> list[dict]:
+        """Coming-soon and now-showing films together (the only ones the bot deals with)."""
+        return self.listing("coming-soon", force) + self.listing("on-sale", force)
 
     def venues(self) -> dict[str, str]:
         """Map of venue id -> display name."""
