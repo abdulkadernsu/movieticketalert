@@ -35,7 +35,6 @@ from dataclasses import dataclass, field
 # --- how the site is built (selectors taken from the site's own JavaScript) -------------
 SEAT = "[data-seat-id]"
 GRID = '[data-testid="seat-grid"]'
-SIGNIN_PROMPT = '[data-testid="tenant-seats-signin-prompt"]'
 HOLD_ERROR = '[data-testid="tenant-seats-hold-error"]'
 COUNTDOWN = '[data-testid="booking-bar-hold-countdown"]'
 PROCEED = 'button[aria-label^="Proceed to checkout"]'
@@ -44,7 +43,6 @@ TURNSTILE = '[data-testid="tenant-seats-turnstile"]'
 # Only http(s) links outside the cinema's own hosts count as the payment page.
 OWN_HOSTS = ("starcineplex.com", "kichole.com", "cloudflare.com", "google", "gstatic")
 PAY_WORDS = re.compile(r"\b(pay|payment|checkout|complete|confirm|proceed|buy)\b", re.I)
-SIGNED_IN_HINT = '[data-testid="header-my-tickets"]'
 
 GRAB_TIMEOUT = 120.0          # a whole grab, including the site's own seat lock
 NAV_TIMEOUT = 45_000
@@ -175,10 +173,10 @@ class Grabber:
                 except Exception:  # noqa: BLE001
                     pass
 
-    def _launch(self, pw, who: str):
+    def _launch(self, pw, who: str, headless: bool | None = None):
         options = {
             "user_data_dir": self.profile_dir(who),
-            "headless": bool(self.cfg.booker_headless),
+            "headless": bool(self.cfg.booker_headless) if headless is None else headless,
             "viewport": {"width": 1280, "height": 900},
             "locale": "en-US",
             "args": ["--no-first-run", "--no-default-browser-check"],
@@ -254,7 +252,9 @@ class Grabber:
             page.wait_for_selector(GRID, timeout=NAV_TIMEOUT)
         except Exception:  # noqa: BLE001
             if page.locator('[data-testid="tenant-seats-booking-closed"]').count():
-                raise BookingError("Booking has not opened for this show.") from None
+                raise BookingError(
+                    "Online booking is closed for this show — the site stops it 60 "
+                    "minutes before the start.") from None
             raise BookingError("The seat map did not load — the site may be busy.") from None
 
     def _ensure_session(self, page, who: str, credentials: dict) -> bool:
@@ -324,20 +324,23 @@ class Grabber:
         raise BookingError("Could not find the sign-in button on the page.")
 
     def _signed_in(self, page) -> bool:
+        """Ask the site itself: its own session endpoint answers 200 only when signed in.
+
+        The header shows a "My tickets" link either way, so it says nothing about
+        whether there is a session; /api/auth/token does.
+        """
         try:
-            if page.locator(SIGNED_IN_HINT).count():
-                return True
-            if page.locator(SIGNIN_PROMPT).count():
-                return False
-            # No header badge and no prompt: the seat map itself is the last signal.
-            return bool(page.locator(GRID).count()) and "/auth/sign-in" not in page.url
+            status = page.evaluate(
+                "async () => { const r = await fetch('/api/auth/token',"
+                " {credentials:'include', cache:'no-store'}); return r.status; }")
+            return int(status) == 200
         except Exception:  # noqa: BLE001
             return False
 
     def _click_seats(self, page, seats: list[str]) -> None:
         for label in seats:
-            seat = page.locator(f'[data-seat-id="{label}"]').first
-            if not seat.count():
+            seat = self._find_seat(page, label)
+            if seat is None:
                 raise BookingError(f"Seat {label} is not on the map for this show.")
             try:
                 seat.scroll_into_view_if_needed(timeout=8000)
@@ -348,6 +351,32 @@ class Grabber:
             if page.locator(HOLD_ERROR).count():
                 message = _text(page, HOLD_ERROR)
                 raise BookingError(message or "The site refused to hold those seats.")
+
+    def _find_seat(self, page, label: str):
+        """Find one seat, nudging the hall into view first — big halls render in sections."""
+        selector = f'[data-seat-id="{label}"]'
+        try:
+            page.wait_for_selector(selector, timeout=5000)
+            return page.locator(selector).first
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            row = label.rstrip("0123456789")
+            header = page.locator(f'[data-row-label="{row}"]').first
+            if row and header.count():
+                header.scroll_into_view_if_needed(timeout=5000)
+        except Exception:  # noqa: BLE001
+            pass
+        scroller = page.locator('[data-testid="seat-map-scroller"]').first
+        for _ in range(6):
+            if page.locator(selector).count():
+                return page.locator(selector).first
+            try:
+                scroller.evaluate("el => el.scrollBy(0, Math.max(240, el.clientHeight * 0.8))")
+            except Exception:  # noqa: BLE001
+                break
+            time.sleep(0.35)
+        return page.locator(selector).first if page.locator(selector).count() else None
 
     def _selected_labels(self, page, wanted: list[str]) -> list[str]:
         """Confirm from the page that our seats really are the selection."""
@@ -477,19 +506,25 @@ def _text(page, selector: str) -> str:
 
 # ---- signing in ------------------------------------------------------------------------
 
-def login(cfg, log=print, timeout: float = 300.0) -> bool:
+def login(cfg, log=print, timeout: float = 300.0, who: str = "") -> bool:
     """Open a real Chrome window so the owner can sign in (and solve any check) once.
 
     The session lives in the profile folder afterwards, so grabs do not need the
     password at all -- and the site's e-mail one-time code stays a human step.
+
+    The profile is named after the chat that will grab with it (the owner's chat id
+    by default), because a grab opens the profile of the chat that asked for it.
     """
     sync_playwright = _load_sync_playwright()
     grabber = Grabber(cfg, log)
+    owners = list(getattr(cfg, "telegram_chat_ids", None) or [])
+    who = str(who or (owners[0] if owners else "owner"))
     with sync_playwright() as pw:
-        browser = grabber._launch(pw, "owner")
+        browser = grabber._launch(pw, who, headless=False)   # a person has to see it
         try:
             page = browser.pages[0] if browser.pages else browser.new_page()
-            page.goto(f"{cfg.site_base}/", wait_until="domcontentloaded")
+            page.goto(f"{cfg.site_base}/auth/sign-in?returnTo=%2F",
+                      wait_until="domcontentloaded")
             log("A Chrome window is open. Sign in to Star Cineplex there.")
             log("The window closes by itself once you are signed in (or after 5 minutes).")
             deadline = time.monotonic() + timeout
