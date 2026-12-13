@@ -1,8 +1,8 @@
 # movieticketalert
 
-Messages you on **Telegram** the moment tickets for **Avengers: Doomsday**
-open at [Star Cineplex](https://starcineplex.com/). It runs for free on GitHub Actions, so
-your PC and phone can be off.
+A Telegram bot that messages you the moment tickets for **Avengers: Doomsday** open at
+[Star Cineplex](https://starcineplex.com/). Anyone can subscribe by opening the bot and
+pressing **Start**. It runs for free on GitHub Actions, so your PC and phone can be off.
 
 ## How it works
 
@@ -22,6 +22,25 @@ Two days after the release date the tracker switches itself off.
 **How fast is it?** Normally within about 15 seconds of booking opening. Roughly every
 5.5 hours one GitHub run hands over to the next, which can add up to a minute.
 
+## Sharing the bot
+
+Give people the bot's link (`t.me/<your bot's username>`). They press **Start** and are
+subscribed; the bot replies straight away with the current status.
+
+| Command | What it does |
+|---|---|
+| `/start` | subscribe to the ticket alert |
+| `/status` | show whether booking is open right now |
+| `/stop` | unsubscribe |
+
+- Subscribers get the real alerts: booking open, showtimes listed, now showing, release
+  date changed. The daily check-in and technical warnings go to the owner only.
+- However many people subscribe, the site is still checked once every 15 seconds.
+- The subscriber list is saved **encrypted** (the key comes from the bot token), because
+  this repository is public. Chat ids are never written to the logs. If you ever replace
+  the bot token, the list can no longer be read and people must press Start again.
+- People who block the bot are removed automatically.
+
 ## Set up (once, about 5 minutes)
 
 ### 1. Telegram
@@ -39,7 +58,7 @@ secret**, and add:
 | Secret | Value |
 |---|---|
 | `TELEGRAM_BOT_TOKEN` | the token from BotFather |
-| `TELEGRAM_CHAT_ID` | your numeric id (several ids can be separated by commas) |
+| `TELEGRAM_CHAT_ID` | the owner's numeric id (several can be separated by commas) |
 
 Secrets are encrypted: they never appear in the code or in the logs.
 

@@ -28,7 +28,7 @@ def send_test_alert(channels: list) -> int:
     for channel in channels:
         try:
             channel.send("\U0001F514 Test alert from your ticket tracker",
-                         "If you can read this, this channel works.")
+                         "If you can read this, this channel works.", owner_only=True)
             log(f"Test alert sent via {channel.name}.")
         except Exception as error:  # noqa: BLE001
             failed += 1
@@ -50,7 +50,7 @@ def main(argv: list[str] | None = None) -> int:
             stream.reconfigure(encoding="utf-8", errors="replace")
 
     cfg = load_config()
-    channels = build_channels(cfg)
+    channels = build_channels(cfg, log)
 
     if args.test_alert:
         return send_test_alert(channels)
@@ -74,6 +74,8 @@ def main(argv: list[str] | None = None) -> int:
         _disable(github)
         return 0
 
+    if tracker.bot:
+        tracker.bot.setup()
     log(f"Watching '{cfg.movie_slug}' every {tracker.interval}s via "
         f"{', '.join(c.name for c in channels)}.")
     deadline = time.monotonic() + cfg.run_minutes * 60 if cfg.run_minutes > 0 else None
@@ -108,7 +110,7 @@ def main(argv: list[str] | None = None) -> int:
                 log("Run time is up; handing over.")
                 return 0
             wait = min(wait, remaining)
-        time.sleep(max(wait, 1))
+        tracker.idle(max(wait, 1))
 
 
 def _disable(github: GitHub | None) -> None:

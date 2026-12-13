@@ -8,6 +8,7 @@ from unittest import mock
 from tracker.config import DHAKA, load_config
 from tracker.core import Tracker
 from tracker.detect import find_events, render
+from tracker.notify import TelegramChannel, TelegramError, seal, unseal
 from tracker.state import FileStore, MemoryStore
 
 BASHUNDHARA, SKS = "venue-bash", "venue-sks"
@@ -49,12 +50,14 @@ class FakeChannel:
     def __init__(self, name):
         self.name = name
         self.sent = []
+        self.audience = []
         self.broken = False
 
-    def send(self, subject, body, silent=False):
+    def send(self, subject, body, silent=False, owner_only=False):
         if self.broken:
             raise RuntimeError("channel down")
         self.sent.append((subject, body, silent))
+        self.audience.append("owner" if owner_only else "everyone")
 
 
 def make_tracker(feed, channels, store=None):
@@ -201,6 +204,114 @@ class TrackerTests(unittest.TestCase):
             self.assertEqual(store.load(), {})
             store.save({"sent": {"selling:x": ["telegram"]}})
             self.assertEqual(store.load(), {"sent": {"selling:x": ["telegram"]}})
+
+
+class FakeTelegram(TelegramChannel):
+    """A real TelegramChannel with the network replaced by a script."""
+
+    def __init__(self, owner_ids=("1",)):
+        super().__init__("123:TESTTOKEN", list(owner_ids), log=lambda message: None)
+        self.outbox = []          # (chat_id, text)
+        self.inbox = []           # updates waiting to be read
+        self.gone = set()         # chat ids that blocked the bot
+
+    def _call(self, method, payload, timeout=15):
+        if method == "getUpdates":
+            offset = payload.get("offset", 0)
+            return [u for u in self.inbox if u["update_id"] >= offset]
+        if method == "sendMessage":
+            if payload["chat_id"] in self.gone:
+                raise TelegramError(403, "Forbidden: bot was blocked by the user")
+            self.outbox.append((payload["chat_id"], payload["text"]))
+        return True
+
+    def says(self, chat_id, text):
+        self.inbox.append({"update_id": len(self.inbox) + 1,
+                           "message": {"chat": {"id": int(chat_id)}, "text": text}})
+        self.poll_updates()
+
+    def to(self, chat_id):
+        return [text for cid, text in self.outbox if cid == str(chat_id)]
+
+
+class SubscribeTests(unittest.TestCase):
+    def test_start_subscribes_and_stop_unsubscribes(self):
+        bot = FakeTelegram()
+        bot.status = "Site status: ComingSoon."
+        bot.says(55, "/start")
+        self.assertEqual(bot.subscribers, {"55"})
+        self.assertIn("You're subscribed", bot.to(55)[0])
+        self.assertIn("Site status: ComingSoon.", bot.to(55)[0])
+        bot.says(55, "/start")                      # pressing Start twice is harmless
+        self.assertEqual(bot.subscribers, {"55"})
+        bot.says(55, "/stop")
+        self.assertEqual(bot.subscribers, set())
+
+    def test_each_message_is_answered_once(self):
+        bot = FakeTelegram()
+        bot.says(55, "/status")
+        bot.poll_updates()
+        bot.poll_updates()
+        self.assertEqual(len(bot.to(55)), 1)
+
+    def test_alert_reaches_owner_and_subscribers_but_housekeeping_only_owner(self):
+        bot = FakeTelegram(owner_ids=("1",))
+        bot.says(55, "/start")
+        bot.says(66, "/start")
+        bot.outbox.clear()
+        bot.send("TICKETS OPEN", "body")
+        self.assertEqual(sorted(cid for cid, _ in bot.outbox), ["1", "55", "66"])
+        bot.outbox.clear()
+        bot.send("Still watching", "body", owner_only=True)
+        self.assertEqual([cid for cid, _ in bot.outbox], ["1"])
+
+    def test_someone_who_blocked_the_bot_is_dropped_without_stopping_the_rest(self):
+        bot = FakeTelegram()
+        bot.says(55, "/start")
+        bot.says(66, "/start")
+        bot.outbox.clear()
+        bot.gone.add("55")
+        bot.send("TICKETS OPEN", "body")
+        self.assertEqual(sorted(cid for cid, _ in bot.outbox), ["1", "66"])
+        self.assertEqual(bot.subscribers, {"66"})
+
+    def test_send_fails_only_when_nobody_was_reached(self):
+        bot = FakeTelegram()
+        bot.gone.add("1")
+        with self.assertRaises(RuntimeError):
+            bot.send("TICKETS OPEN", "body")
+
+    def test_saved_subscriber_list_is_unreadable_without_the_token(self):
+        blob = seal("123:TESTTOKEN", ["55", "66"])
+        self.assertNotIn("55", blob)
+        self.assertEqual(unseal("123:TESTTOKEN", blob), ["55", "66"])
+        with self.assertRaises(ValueError):
+            unseal("999:OTHERTOKEN", blob)
+
+    def test_subscribers_survive_a_restart_and_get_the_alert(self):
+        store, feed = MemoryStore(), FakeFeed()
+        bot = FakeTelegram()
+        tracker = make_tracker(feed, [bot], store)
+        tracker.poll(NOW)
+        bot.says(55, "/start")
+        tracker._save()
+        self.assertNotIn("55", str(store.data))      # never stored in the clear
+
+        bot2 = FakeTelegram()
+        tracker2 = make_tracker(feed, [bot2], store)
+        self.assertEqual(bot2.subscribers, {"55"})
+        feed.show_data = [show()]
+        tracker2.poll(NOW + timedelta(hours=6))
+        self.assertTrue(any("TICKETS OPEN" in text for text in bot2.to(55)))
+        self.assertTrue(any("TICKETS OPEN" in text for text in bot2.to(1)))
+
+    def test_running_message_goes_to_owner_only(self):
+        channel = FakeChannel("telegram")
+        tracker = make_tracker(FakeFeed(shows=[show()]), [channel])
+        tracker.poll(NOW)
+        self.assertEqual(channel.audience, ["everyone", "owner"])
+        self.assertIn("TICKETS OPEN", channel.sent[0][0])
+        self.assertIn("Tracker is running", channel.sent[1][0])
 
 
 if __name__ == "__main__":
