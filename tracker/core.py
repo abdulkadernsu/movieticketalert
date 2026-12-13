@@ -50,6 +50,7 @@ class Tracker:
         self.notified = private.get("notified", {})
         if self.bot is not None:
             self.bot.set_subs(private.get("subscriptions", {}))
+            self.bot.set_accounts(private.get("accounts", {}))
             for owner in self.bot.owner_ids:
                 self.bot._subscribe(str(owner), self.cfg.default_slug)
             self.log(f"Watching {len(self.bot.all_slugs())} films for "
@@ -73,7 +74,8 @@ class Tracker:
 
     def _save(self) -> None:
         if self.bot is not None:
-            private = {"subscriptions": self.bot.subs_plain(), "notified": self.notified}
+            private = {"subscriptions": self.bot.subs_plain(), "notified": self.notified,
+                       "accounts": self.bot.accounts_plain()}
             self.state["private"] = seal(self._key, private) if self._key \
                 else __import__("json").dumps(private, sort_keys=True)
             self.bot.changed = False

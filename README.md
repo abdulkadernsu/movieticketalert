@@ -10,16 +10,62 @@ Actions, so your PC and phone can be off.
 Open the bot and press **Start**. You'll see a menu:
 
 - **🔜 Coming soon** / **🎞 Now showing** — browse the full list; tap a film to open it.
-- On a film: **🔔 Alert me** to track it, **🎟 Pick seats & pay** if tickets are open.
+- On a film: **🔔 Alert me** to track it, **🪑 Seats** to see the hall and pick seats.
 - **🔔 My alerts** — the films you track; tap one to stop tracking it.
+- **🎟 My booking account** — connect your Star Cineplex login (optional, see below).
 
 Commands: `/start` menu · `/movies` the list · `/alerts` your films · `/stop` cancel all.
 
 Each film's alert goes only to the people who asked for it, lists each branch (Bashundhara
 City first) with dates and times, and gives each branch a **direct link to that showtime's
-seat-selection page** on the official site — one tap from the alert to picking seats and
-paying. You book and pay yourself on starcineplex.com; the bot never handles seats or money.
-An alert is sent once per person per branch, so you never get the same one twice.
+seat-selection page** on the official site. An alert is sent once per person per branch, so
+you never get the same one twice.
+
+## Grabbing seats and getting a payment link
+
+Tapping **🪑 Seats** opens a live map of the hall: `·` is free, `✕` is taken. Tap the seats
+you want (they show as `✅` and the total price appears), then tap **🎟 Grab N seats & get
+payment link**. The bot takes those exact seats, and seconds later messages you the
+**payment link** — the page where you pay. Nothing else to click through.
+
+Two things are worth knowing before you rely on this:
+
+- **The hold lasts about two minutes.** That is the cinema's own limit, not the bot's.
+  Have your card or bKash ready *before* you tap. Pay on the link as soon as it arrives.
+- **The site asks a browser to prove it is human before any seat can be held.** I checked
+  every live show: the hold endpoint always requires a Cloudflare Turnstile token, which
+  only a real browser can produce. That is why the grabber drives Chrome instead of
+  quietly calling the API — and why it can occasionally still stop at a "verify you are
+  human" box. When that happens you get a message saying so, plus the link to do it
+  yourself.
+
+### One-time setup
+
+Seat grabbing needs a browser Playwright can drive:
+
+```
+python -m pip install playwright
+python -m playwright install chromium      (skip if Google Chrome is installed)
+python -m tracker --login                  sign in to Star Cineplex once, in a real window
+```
+
+`--login` saves the session in `.browser-profile/`, so the password is never stored and
+the site's e-mail one-time code stays a human step. Alerts keep working without any of
+this — grabbing is the only part that needs it.
+
+### Letting other people use it
+
+By default only the owner (`TELEGRAM_CHAT_ID`) can grab seats. Add chat ids to the
+`BOOKING_CHATS` repository variable to allow more people. Each person connects their own
+account with **🎟 My booking account**: they send their e-mail, then their password, and
+the bot deletes the password message immediately. The password is stored encrypted in the
+state file with a key derived from the bot token, and is only ever used to sign in on
+their behalf.
+
+> **Think before you open this up.** A bot that accepts other people's cinema passwords
+> is, to an outsider, indistinguishable from a phishing bot — and if the repository or
+> state branch leaks, so do those accounts. Keep `BOOKING_CHATS` short and keep the
+> repository private if you store anyone else's login.
 
 ## How it works
 
@@ -44,8 +90,9 @@ up per person. The subscriber list is stored **encrypted** (the key comes from t
 token) because this repository is public, and chat ids are never written to the logs. If
 you ever replace the bot token, the saved list can no longer be read and people re-subscribe.
 
-> This is an unofficial personal tool. It reads public data and books nothing. Tell your
-> users alerts can be late or missed, and that they book through the official site themselves.
+> This is an unofficial personal tool, not run by Star Cineplex. Alerts can be late or
+> missed, and seat holds can fail when the site is busy. It never pays for anything: you
+> complete every payment yourself on the link it sends.
 
 ## Set up (once, about 5 minutes)
 
@@ -99,6 +146,10 @@ Optional repository **variables** (same Settings page, "Variables" tab):
 | `PRIMARY_VENUE` | `bashundhara` | branch listed first |
 | `MAX_MOVIES` | `25` | most films watched at once |
 | `ORGANIZER_SLUG` | `star-cineplex` | which cinema's catalogue to read |
+| `BOOKER` | `1` | `0` switches seat grabbing off (alerts still work) |
+| `BOOKER_HEADLESS` | `0` | `1` runs Chrome invisibly (servers); `0` shows the window |
+| `BOOKER_PROFILE` | `.browser-profile` | where the signed-in browser session lives |
+| `BOOKING_CHATS` | *(owner only)* | comma-separated chat ids allowed to grab seats |
 
 ## Stop it
 
@@ -107,6 +158,9 @@ progress.
 
 ## Good to know
 
-- It reads public data only and does not book anything.
+- It never pays: a grab holds the seats and hands you the link; you pay.
 - If Star Cineplex changes its feed, the bot warns the owner that it cannot read it.
 - GitHub Actions is free for public repositories. Scheduled runs can start late when busy.
+- Grabbing needs a real browser, so it works best on your own PC. GitHub Actions can run
+  it headlessly, but the site's "verify you are human" check often wins there. Keep the
+  workflow for alerts; run the bot at home when you want a grab.

@@ -56,6 +56,11 @@ class Config:
     github_api: str
     workflow_file: str
     workflow_ref: str
+    booker_enabled: bool
+    booker_headless: bool
+    booker_profile: str
+    booker_diagnostics: str
+    booking_chats: list[str]        # who may grab seats; empty means the owner only
 
     def movie_url(self, slug: str) -> str:
         return f"{self.site_base}/movies/{slug}#showtimes"
@@ -90,4 +95,9 @@ def load_config() -> Config:
         github_api=_env("GITHUB_API_URL", "https://api.github.com").rstrip("/"),
         workflow_file=_env("WORKFLOW_FILE", "tracker.yml"),
         workflow_ref=_env("GITHUB_REF_NAME", "main"),
+        booker_enabled=_env("BOOKER", "1") != "0",
+        booker_headless=_env("BOOKER_HEADLESS", "0") == "1",
+        booker_profile=_env("BOOKER_PROFILE", ".browser-profile"),
+        booker_diagnostics=_env("BOOKER_DIAGNOSTICS", "diagnostics"),
+        booking_chats=_list("BOOKING_CHATS"),
     )

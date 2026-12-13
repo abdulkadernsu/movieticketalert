@@ -17,12 +17,15 @@ import urllib.error
 import urllib.request
 from datetime import datetime
 
+from . import booking
 from .config import DHAKA
 from .detect import find_events, seat_map, text_of
 
 SEND_GAP_SECONDS = 0.05      # Telegram allows roughly 30 messages a second
 GONE_HINTS = ("blocked", "deactivated", "chat not found", "kicked", "not a member")
 MAX_BUTTONS = 30             # most films shown in one browse list
+SEATS_PER_PAGE = 24          # seat buttons in one picker page (Telegram caps a keyboard at 100)
+SEATS_PER_ROW = 8
 
 
 class TelegramError(RuntimeError):
@@ -111,6 +114,11 @@ class TelegramChannel:
         self.changed = False
         self._offset: int | None = None
         self._venue_cache: dict[str, str] | None = None
+        # Seat grabbing. `accounts` is {chat id: {"email", "password"}} and is stored
+        # sealed by the tracker; `picks` is one in-progress seat selection per chat.
+        self.accounts: dict[str, dict] = {}
+        self.picks: dict[str, dict] = {}
+        self._waiting_for: dict[str, str] = {}   # chat id -> "email" | "password"
 
     # -- subscriptions --
     def set_subs(self, plain: dict) -> None:
@@ -225,6 +233,7 @@ class TelegramChannel:
                 {"command": "start", "description": "Browse films and set alerts"},
                 {"command": "movies", "description": "See all films"},
                 {"command": "alerts", "description": "Films you're tracking"},
+                {"command": "login", "description": "Connect your booking account"},
                 {"command": "stop", "description": "Stop all alerts"},
             ]})
         except TelegramError:
@@ -271,8 +280,13 @@ class TelegramChannel:
 
     def _on_message(self, message: dict) -> None:
         chat = str((message.get("chat") or {}).get("id") or "")
-        words = str(message.get("text") or "").strip().split()
+        text = str(message.get("text") or "").strip()
+        words = text.split()
         if not chat or not words:
+            return
+        # A sign-in step is in progress: this message is a credential, not a command.
+        if chat in self._waiting_for:
+            self._take_credential(chat, text, message.get("message_id"))
             return
         command = words[0].split("@")[0].lower()
         if command in ("/start", "/help"):
@@ -281,6 +295,10 @@ class TelegramChannel:
             self._send_list(chat, "cs")
         elif command in ("/alerts", "/mine"):
             self._send_mine(chat)
+        elif command == "/login":
+            self._start_login(chat)
+        elif command == "/logout":
+            self._logout(chat)
         elif command == "/stop":
             had = chat in self.subs
             self.drop(chat)
@@ -288,6 +306,87 @@ class TelegramChannel:
                            "them up again." if had else "You had no alerts set.", silent=False)
         else:
             self._send_menu(chat)
+
+    # -- linking a Star Cineplex account (needed before seats can be held) --
+    def can_book(self, chat: str) -> bool:
+        """Seat grabbing is opt-in per account: an explicit list, or the owner."""
+        allowed = (self.cfg.booking_chats if self.cfg else []) or self.owner_ids
+        return str(chat) in {str(item) for item in allowed}
+
+    def set_accounts(self, plain: dict) -> None:
+        self.accounts = {str(chat): dict(value) for chat, value in (plain or {}).items()
+                         if isinstance(value, dict)}
+
+    def accounts_plain(self) -> dict:
+        return {chat: value for chat, value in self.accounts.items() if value}
+
+    def _delete(self, chat: str, message_id) -> None:
+        """Remove a message that may hold a password."""
+        if message_id is None:
+            return
+        try:
+            self._call("deleteMessage", {"chat_id": chat, "message_id": message_id})
+        except TelegramError:
+            pass
+
+    def _start_login(self, chat: str) -> None:
+        if not self.can_book(chat):
+            self._send_one(chat, "🎟 Seat grabbing isn't switched on for this chat.\n\n"
+                           "The owner can add you with the BOOKING_CHATS setting.",
+                           silent=False)
+            return
+        if self.cfg and not self.cfg.booker_enabled:
+            self._send_one(chat, "🎟 Seat grabbing is switched off for this bot "
+                           "(BOOKER=0). Alerts still work.", silent=False)
+            return
+        ready, why = booking.available(self.cfg) if self.cfg else (True, "")
+        note = "" if ready else f"\n\n⚠️ Not ready on this machine yet: {why}"
+        self._waiting_for[chat] = "email"
+        self._send_one(chat, "🎟 *Connect your Star Cineplex account*\n\n"
+                       "Send the e-mail address of your starcineplex.com account.\n\n"
+                       "Then send its password. I delete that message the moment I read it, "
+                       "and I only ever use it to sign in and hold your seats.\n\n"
+                       "Send /cancel to stop. You never need an account just to get alerts."
+                       .replace("*", "") + note, silent=False)
+
+    def _take_credential(self, chat: str, text: str, message_id) -> None:
+        step = self._waiting_for.get(chat)
+        if text.strip().lower() in ("/cancel", "cancel", "/stop"):
+            self._waiting_for.pop(chat, None)
+            self._send_one(chat, "Cancelled. Nothing was saved.", silent=False)
+            return
+        if step == "email":
+            address = text.strip()
+            if "@" not in address or " " in address or len(address) > 120:
+                self._send_one(chat, "That doesn't look like an e-mail address. "
+                               "Send it again, or /cancel.", silent=False)
+                return
+            self._delete(chat, message_id)      # the address itself is not sensitive, but tidy
+            self.accounts.setdefault(chat, {})["email"] = address
+            self._waiting_for[chat] = "password"
+            self._send_one(chat, "Now send your Star Cineplex password.\n\n"
+                           "I delete the message straight away. Send /cancel to stop.",
+                           silent=False)
+            return
+        # The password itself: delete it first, then remember it.
+        self._delete(chat, message_id)
+        self._waiting_for.pop(chat, None)
+        self.accounts.setdefault(chat, {})["password"] = text
+        self.changed = True
+        email = self.accounts[chat].get("email", "")
+        self._send_one(chat, f"✅ Saved for {email}.\n\n"
+                       "I'll sign in and hold seats for you when you tap "
+                       "\"Grab seats & get payment link\" on a showtime. "
+                       "Send /logout to remove it.", silent=False)
+
+    def _logout(self, chat: str) -> None:
+        had = bool(self.accounts.pop(chat, None))
+        self._waiting_for.pop(chat, None)
+        self.picks.pop(chat, None)
+        if had:
+            self.changed = True
+        self._send_one(chat, "🔒 Account removed from the bot." if had
+                       else "No account was saved in this chat.", silent=False)
 
     def _on_callback(self, query: dict) -> None:
         data = str(query.get("data") or "")
@@ -299,6 +398,9 @@ class TelegramChannel:
             return
         if data in ("home", "menu"):
             self._send_menu(chat, message_id)
+        elif data == "login":
+            toast = ""
+            self._start_login(chat)
         elif data in ("list:cs", "list:ns"):
             self._send_list(chat, data.split(":")[1], message_id)
         elif data == "mine":
@@ -306,7 +408,15 @@ class TelegramChannel:
         elif data.startswith("map:"):
             parts = data.split(":")
             if len(parts) == 3 and parts[2].isdigit():
-                toast = self._send_seat_map(chat, parts[1], int(parts[2]))
+                toast = self._open_picker(chat, parts[1], int(parts[2]), message_id)
+        elif data.startswith("s:"):
+            toast = self._toggle_seat(chat, data[2:], message_id)
+        elif data.startswith("sp:"):
+            toast = self._page_seats(chat, data[3:], message_id)
+        elif data.startswith("pa:"):
+            toast = self._auto_pick(chat, data[3:], message_id)
+        elif data == "g":
+            toast = self._grab(chat, message_id)
         elif data.startswith("m:"):
             self._send_detail(chat, data[2:], message_id, edit=False)
         elif data.startswith("sub:"):
@@ -333,6 +443,10 @@ class TelegramChannel:
             [{"text": "🎞 Now showing", "callback_data": "list:ns"}],
             [{"text": f"🔔 My alerts ({mine})" if mine else "🔔 My alerts", "callback_data": "mine"}],
         ]
+        if self.can_book(chat):
+            connected = "✅" if self.accounts.get(chat) else "🎟"
+            keyboard.append([{"text": f"{connected} My booking account",
+                              "callback_data": "login"}])
         self._send_one(chat, text, silent=False, keyboard=keyboard, message_id=message_id)
 
     def _send_list(self, chat: str, which: str, message_id=None) -> None:
@@ -434,51 +548,235 @@ class TelegramChannel:
                 pass   # Telegram could not fetch the image; show text instead
         self._send_one(chat, caption, silent=False, keyboard=keyboard)
 
-    def _send_seat_map(self, chat: str, slug: str, index: int) -> str:
-        """Show a read-only seat map for one branch's soonest open show.
-
-        It only displays which seats are free; picking seats and paying happen on
-        the official page the Book button links to. Returns a short toast string.
-        """
+    # -- seat picker -----------------------------------------------------------------
+    def _selling(self, slug: str) -> tuple[dict | None, list[dict], list]:
+        """The film, its raw shows, and its open showtimes (one per branch)."""
         movie = self._find(slug)
-        if not movie:
-            return "That film isn't listed anymore."
+        if not movie or not self.feed:
+            return None, [], []
         try:
-            shows = self.feed.shows(movie["id"]) if self.feed else []
+            shows = self.feed.shows(movie["id"])
             events = find_events(movie, shows, self._venues(),
                                  datetime.now(DHAKA).date(),
                                  self.cfg.primary_venue if self.cfg else "bashundhara",
                                  show_url=self.cfg.show_url if self.cfg else None)
-            selling = [e for e in events if e.kind == "selling"]
         except Exception:  # noqa: BLE001
-            return "Couldn't load seats just now — try again."
+            return movie, [], []
+        return movie, shows, [e for e in events if e.kind == "selling"]
+
+    def _pricing(self, shows: list[dict], show_id: str) -> dict[str, int]:
+        show = next((s for s in shows if str(s.get("id")) == show_id), {})
+        return {str(item.get("category")): int(item.get("price") or 0)
+                for item in (show.get("pricing") or []) if isinstance(item, dict)}
+
+    def _open_picker(self, chat: str, slug: str, index: int, message_id=None) -> str:
+        """Open the seat picker for one branch's soonest open show."""
+        movie, shows, selling = self._selling(slug)
+        if not movie:
+            return "That film isn't listed anymore."
         if index >= len(selling):
             self._send_detail(chat, slug, edit=False)
             return "Those seats aren't open now."
         event = selling[index]
         try:
-            grid, free, total = seat_map(self.feed.availability(event.show_id))
+            availability = self.feed.availability(event.show_id) if self.feed else {}
         except Exception:  # noqa: BLE001
-            grid, free, total = "", event.seats_left, event.seats_total
+            availability = {}
+        self.picks[chat] = {
+            "slug": slug, "show_id": event.show_id, "venue": event.venue,
+            "when": event.lines[0].split(": ", 1)[-1] if event.lines else "",
+            "seats": set(), "page": 0, "availability": availability,
+            "pricing": self._pricing(shows, event.show_id), "book_url": event.book_url,
+            "message_id": None,
+        }
+        return self._render_picker(chat, edit_from=message_id, fresh=True)
 
-        title = text_of(movie.get("title")) or slug
-        when = event.lines[0].split(": ", 1)[-1] if event.lines else ""
-        seats_note = f"{free} of {total} free" if free is not None and total else "see below"
-        head = (f"🎬 {html.escape(title)} — {html.escape(event.venue)}\n"
-                f"🕒 {html.escape(when)}  ·  {seats_note}\n\n")
-        if grid:
-            text = (head + f"<pre>{html.escape(grid)}</pre>\n"
-                    "· = free   ✕ = taken\n\n"
-                    "Tap Book to pick your seats and pay on the official page.")
-        else:
-            text = head + "Seat details aren't available for this show right now."
-
-        keyboard = []
-        if event.book_url:
-            keyboard.append([{"text": "🎟 Book these seats", "url": event.book_url}])
-        keyboard.append([{"text": "⬅ Back", "callback_data": f"m:{slug}"[:64]}])
-        self._send_one(chat, text, silent=False, keyboard=keyboard, html=True)
+    def _render_picker(self, chat: str, edit_from=None, fresh: bool = False) -> str:
+        pick = self.picks.get(chat)
+        if not pick:
+            return "Open a showtime's seats first."
+        text, keyboard = self._picker_view(chat, pick)
+        try:
+            if not fresh and pick.get("message_id") is not None:
+                self._call("editMessageText", {
+                    "chat_id": chat, "message_id": pick["message_id"], "text": text,
+                    "parse_mode": "HTML", "disable_web_page_preview": True,
+                    "reply_markup": {"inline_keyboard": keyboard}})
+                return ""
+        except TelegramError:
+            pass   # the message is too old to edit: fall through and send a new one
+        result = self._call("sendMessage", {
+            "chat_id": chat, "text": text, "parse_mode": "HTML",
+            "disable_web_page_preview": True, "disable_notification": False,
+            "reply_markup": {"inline_keyboard": keyboard}})
+        if isinstance(result, dict):
+            pick["message_id"] = result.get("message_id")
         return ""
+
+    def _picker_view(self, chat: str, pick: dict) -> tuple[str, list]:
+        availability = pick.get("availability") or {}
+        grid, free, total = seat_map(availability)
+        seats = [s for s in (availability.get("seats") or []) if isinstance(s, dict)]
+        chosen: set[str] = pick.get("seats") or set()
+        pricing = pick.get("pricing") or {}
+
+        def price_of(seat: dict) -> int:
+            return pricing.get(str(seat.get("category")), 0)
+
+        selectable = [s for s in seats
+                      if str(s.get("status") or "").lower() == "available"
+                      and not s.get("onlineLocked") and not s.get("onlineHold")
+                      and s.get("seatId")]
+        selectable.sort(key=lambda s: (str(s.get("row")), int(s.get("column") or 0)))
+
+        movie = self._find(pick["slug"]) or {}
+        head = (f"🎬 {html.escape(text_of(movie.get('title')) or pick['slug'])}"
+                f" — {html.escape(pick['venue'])}\n"
+                f"🕒 {html.escape(pick['when'])}")
+        if free is not None and total:
+            head += f"  ·  {free} of {total} free"
+        body = f"\n\n<pre>{html.escape(grid)}</pre>\n· free   ✕ taken   ✅ yours\n" if grid else "\n\n"
+
+        selected = sorted(chosen, key=lambda label: (label.rstrip("0123456789"), len(label), label))
+        total_price = sum(price_of(s) for s in seats if s.get("seatId") in chosen)
+        if selected:
+            money = f"  ·  {booking.money(total_price)}" if total_price else ""
+            body += f"\n✅ Selected: {', '.join(selected)}{money}"
+        else:
+            body += "\nTap seats below to choose them."
+
+        keyboard: list[list[dict]] = []
+        pages = max(1, (len(selectable) + SEATS_PER_PAGE - 1) // SEATS_PER_PAGE)
+        page = max(0, min(int(pick.get("page") or 0), pages - 1))
+        pick["page"] = page
+        window = selectable[page * SEATS_PER_PAGE:(page + 1) * SEATS_PER_PAGE]
+        for start in range(0, len(window), SEATS_PER_ROW):
+            row = []
+            for seat in window[start:start + SEATS_PER_ROW]:
+                label = str(seat["seatId"])
+                mark = "✅ " if label in chosen else ""
+                row.append({"text": f"{mark}{label}", "callback_data": f"s:{label}"[:64]})
+            keyboard.append(row)
+        if pages > 1:
+            keyboard.append([
+                {"text": "◀", "callback_data": f"sp:-1"},
+                {"text": f"{page + 1}/{pages}", "callback_data": "sp:0"},
+                {"text": "▶", "callback_data": "sp:1"},
+            ])
+        if len(chosen) < 10:
+            keyboard.append([{"text": "✨ Pick 2 together", "callback_data": "pa:2"},
+                             {"text": "✨ Pick 3", "callback_data": "pa:3"}])
+        if chosen:
+            keyboard.append([{"text": f"🎟 Grab {len(chosen)} seat"
+                                      f"{'s' if len(chosen) > 1 else ''} & get payment link",
+                              "callback_data": "g"}])
+        elif pick.get("book_url"):
+            keyboard.append([{"text": "🌐 Open the site", "url": pick["book_url"]}])
+        keyboard.append([{"text": "⬅ Back", "callback_data": f"m:{pick['slug']}"[:64]}])
+        return head + body, keyboard
+
+    def _toggle_seat(self, chat: str, label: str, message_id=None) -> str:
+        pick = self.picks.get(chat)
+        if not pick:
+            return "Open a showtime's seats first."
+        label = label.strip().upper()
+        chosen: set[str] = pick["seats"]
+        if label in chosen:
+            chosen.discard(label)
+            toast = f"Seat {label} removed"
+        else:
+            if len(chosen) >= 10:
+                return "That's the most seats one order can hold."
+            chosen.add(label)
+            toast = f"Seat {label} selected"
+        try:
+            self._render_picker(chat)
+        except TelegramError:
+            pass
+        return toast
+
+    def _page_seats(self, chat: str, delta: str, message_id=None) -> str:
+        pick = self.picks.get(chat)
+        if not pick:
+            return "Open a showtime's seats first."
+        try:
+            step = int(delta)
+        except ValueError:
+            step = 0
+        pick["page"] = max(0, int(pick.get("page") or 0) + step)
+        try:
+            self._render_picker(chat)
+        except TelegramError:
+            pass
+        return ""
+
+    def _auto_pick(self, chat: str, count: str, message_id=None) -> str:
+        """Add the best adjacent seats near the middle, for people who don't mind."""
+        pick = self.picks.get(chat)
+        if not pick:
+            return "Open a showtime's seats first."
+        try:
+            want = max(1, min(int(count), 10))
+        except ValueError:
+            want = 2
+        found = booking.seats_from_availability(pick.get("availability") or {}, want)
+        if not found:
+            return f"No {want} seats together are free."
+        pick["seats"].update(found)
+        try:
+            self._render_picker(chat)
+        except TelegramError:
+            pass
+        return f"{' + '.join(found)} selected"
+
+    # -- grabbing the seats ----------------------------------------------------------
+    def _grab(self, chat: str, message_id=None) -> str:
+        pick = self.picks.get(chat)
+        if not pick or not pick.get("seats"):
+            return "Choose at least one seat first."
+        if not self.can_book(chat):
+            self._send_one(chat, "🎟 Seat grabbing is switched off for this chat.",
+                           silent=False)
+            return "Not available"
+        ready, why = booking.available(self.cfg) if self.cfg else (False, "")
+        if not ready:
+            self._send_one(chat, f"🎟 Can't grab seats here.\n\n{why}", silent=False)
+            return "Unavailable"
+
+        seats = sorted(pick["seats"])
+        account = self.accounts.get(chat) or {}
+        title = text_of((self._find(pick["slug"]) or {}).get("title")) or pick["slug"]
+        self._send_one(chat, f"⏳ Holding {', '.join(seats)} — this takes a few seconds. "
+                       "Don't close anything.", silent=False)
+        grabber = booking.Grabber(self.cfg, self.log)
+        try:
+            result = grabber.grab(chat, pick["show_id"], seats, credentials=account)
+        except Exception as error:  # noqa: BLE001  (Playwright missing, browser closed...)
+            result = booking.GrabResult(False, seats=seats, error=str(error))
+
+        if result.ok:
+            lines = [f"✅ Held {len(result.seats)} seat{'s' if len(result.seats) > 1 else ''}: "
+                     f"{', '.join(result.seats)}",
+                     f"🎬 {title} — {pick['venue']}",
+                     f"🕒 {pick['when']}"]
+            if result.price:
+                lines.append(f"💵 {result.price}")
+            lines += ["", "⏱ The hold expires in about 2 minutes. Pay now to keep the seats."]
+            keyboard = [[{"text": "💳 Pay now", "url": result.payment_url}]]
+            self._send_one(chat, "\n".join(lines), silent=False, keyboard=keyboard)
+            self.picks.pop(chat, None)
+            return "Held!"
+
+        lines = [f"⚠️ Couldn't hold those seats: {result.error or 'unknown reason'}"]
+        if result.checkout_url:
+            lines.append(f"\nThe site's checkout page is open here: {result.checkout_url}")
+        if pick.get("book_url"):
+            lines.append(f"\nTry booking yourself: {pick['book_url']}")
+        keyboard: list[list[dict]] = []
+        if pick.get("book_url"):
+            keyboard = [[{"text": "🌐 Open the site", "url": pick["book_url"]}]]
+        self._send_one(chat, "\n".join(lines), silent=False, keyboard=keyboard)
+        return "Failed"
 
     def _send_mine(self, chat: str, message_id=None) -> None:
         slugs = sorted(self.subs.get(chat, set()))

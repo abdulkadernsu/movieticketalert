@@ -7,6 +7,7 @@ import time
 from datetime import datetime
 
 from .config import DHAKA, load_config
+from .booking import login as booking_login
 from .core import Tracker
 from .feed import Feed
 from .notify import DryRunBot, build_channels
@@ -43,6 +44,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="print alerts instead of sending them; saves nothing")
     parser.add_argument("--test-alert", action="store_true",
                         help="send a test message to Telegram and exit")
+    parser.add_argument("--login", action="store_true",
+                        help="open a browser once to sign in to Star Cineplex "
+                             "(saves the session that seat grabbing uses)")
     args = parser.parse_args(argv)
 
     for stream in (sys.stdout, sys.stderr):
@@ -55,6 +59,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.test_alert:
         return send_test_alert(channels)
+
+    if args.login:
+        try:
+            return 0 if booking_login(cfg, log) else 1
+        except Exception as error:  # noqa: BLE001  (Playwright or Chrome missing)
+            log(f"Could not open the sign-in window: {error}")
+            return 1
 
     github = GitHub(cfg) if cfg.on_github else None
     if args.dry_run:

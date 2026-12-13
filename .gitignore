@@ -4,3 +4,13 @@ state.json.tmp
 __pycache__/
 *.pyc
 .venv/
+
+# Seat grabbing: the signed-in Chrome profile, page snapshots, and tooling.
+.browser-profile/
+diagnostics/
+.vendor/
+requirements-booking.local.txt
+
+# Scratch folders left by a sandboxed pip/browser attempt; safe to delete.
+.piptmp/
+.t2/

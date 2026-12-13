@@ -1,5 +1,6 @@
 """Run with:  python -m unittest discover -s tests -v"""
 import os
+import shutil
 import tempfile
 import unittest
 from datetime import date, datetime, timedelta
@@ -10,6 +11,7 @@ from tracker.core import Tracker
 from tracker.detect import find_events, render, seat_map
 from tracker.notify import TelegramChannel, TelegramError, seal, unseal
 from tracker.state import FileStore, MemoryStore
+from tracker import booking
 
 BASHUNDHARA, SKS = "venue-bash", "venue-sks"
 VENUES = {BASHUNDHARA: "Bashundhara City Shopping Mall, Panthapath", SKS: "SKS Tower, Mohakhali"}
@@ -93,6 +95,7 @@ class FakeTelegram(TelegramChannel):
         self.inbox = []
         self.gone = set()
         self.down = False
+        self.deleted = []       # (chat_id, message_id)
 
     def _call(self, method, payload, timeout=15):
         if self.down and method == "sendMessage":
@@ -100,6 +103,9 @@ class FakeTelegram(TelegramChannel):
         if method == "getUpdates":
             offset = payload.get("offset", 0)
             return [u for u in self.inbox if u["update_id"] >= offset]
+        if method == "deleteMessage":
+            self.deleted.append((str(payload["chat_id"]), payload.get("message_id")))
+            return True
         if method in ("sendMessage", "editMessageText", "sendPhoto", "editMessageCaption"):
             if payload["chat_id"] in self.gone:
                 raise TelegramError(403, "Forbidden: bot was blocked by the user")
@@ -113,7 +119,8 @@ class FakeTelegram(TelegramChannel):
 
     def says(self, chat, text):
         self.inbox.append({"update_id": len(self.inbox) + 1,
-                           "message": {"chat": {"id": int(chat)}, "text": text}})
+                           "message": {"chat": {"id": int(chat)}, "text": text,
+                                       "message_id": 100 + len(self.inbox)}})
         self.poll_updates()
 
     def taps(self, chat, data):
@@ -321,24 +328,85 @@ class BotTests(unittest.TestCase):
         _, body = render(events, "Doomsday", "https://x.test/m")
         self.assertIn("12 of 248 seats left", body)
 
-    def test_seat_map_shows_free_and_taken_seats(self):
+    def test_seat_picker_draws_the_hall_and_offers_only_free_seats(self):
         feed = FakeFeed()
         feed.add(movie("dune", title="Dune", now_showing=True),
                  [dict(show(BASHUNDHARA), id="show-x")])
         feed.set_availability("show-x", seats=[
-            {"row": "A", "column": 1, "status": "Available"},
-            {"row": "A", "column": 2, "status": "Booked"},
-            {"row": "B", "column": 1, "status": "Available"},
+            {"seatId": "A1", "row": "A", "column": 1, "status": "Available"},
+            {"seatId": "A2", "row": "A", "column": 2, "status": "Booked"},
+            {"seatId": "B1", "row": "B", "column": 1, "status": "Available"},
         ], available=2, total=3)
         _, bot = make_tracker(feed)
         bot.taps(55, "m:dune")                        # detail card offers a Seats button
         self.assertIn("Seats — Bashundhara City Shopping Mall", bot.to("55")[-1])
-        bot.taps(55, "map:dune:0")                    # open the read-only seat map
-        mp = bot.to("55")[-1]
-        self.assertIn("· = free", mp)
-        self.assertIn("✕", mp)                         # the booked seat is drawn as taken
-        self.assertIn("2 of 3 free", mp)
-        self.assertIn("Book these seats", mp)         # booking still happens on the official page
+        bot.taps(55, "map:dune:0")                    # open the seat picker
+        picker = bot.to("55")[-1]
+        self.assertIn("✕", picker)                     # the booked seat is drawn as taken
+        self.assertIn("2 of 3 free", picker)
+        self.assertIn("A1", picker)                    # free seats are tappable
+        self.assertIn("B1", picker)
+        self.assertNotIn("| A2 |", picker)             # a taken seat is not offered
+
+    def test_tapping_a_seat_toggles_it_and_offers_to_grab(self):
+        feed = FakeFeed()
+        feed.add(movie("dune", title="Dune", now_showing=True),
+                 [dict(show(BASHUNDHARA), id="show-x")])
+        feed.set_availability("show-x", seats=[
+            {"seatId": "A1", "row": "A", "column": 1, "status": "Available",
+             "category": "premium"},
+        ], available=1, total=1)
+        _, bot = make_tracker(feed)
+        bot.taps(55, "map:dune:0")
+        bot.taps(55, "s:A1")
+        selected = bot.to("55")[-1]
+        self.assertIn("Selected: A1", selected)
+        self.assertIn("Grab 1 seat & get payment link", selected)
+        bot.taps(55, "s:A1")                           # tapping again clears it
+        self.assertNotIn("Selected: A1", bot.to("55")[-1])
+
+    def test_picker_shows_the_price_of_the_seats_chosen(self):
+        feed = FakeFeed()
+        feed.add(movie("dune", title="Dune", now_showing=True),
+                 [dict(dict(show(BASHUNDHARA), id="show-x"),
+                       pricing=[{"category": "premium", "price": 50000}])])
+        feed.set_availability("show-x", seats=[
+            {"seatId": "A1", "row": "A", "column": 1, "status": "Available",
+             "category": "premium"},
+            {"seatId": "A2", "row": "A", "column": 2, "status": "Available",
+             "category": "premium"},
+        ], available=2, total=2)
+        _, bot = make_tracker(feed)
+        bot.taps(55, "map:dune:0")
+        bot.taps(55, "s:A1")
+        bot.taps(55, "s:A2")
+        self.assertIn("৳1,000", bot.to("55")[-1])      # two ৳500 seats
+
+    def test_grab_without_a_browser_explains_itself(self):
+        feed = FakeFeed()
+        feed.add(movie("dune", title="Dune", now_showing=True),
+                 [dict(show(BASHUNDHARA), id="show-x")])
+        feed.set_availability("show-x", seats=[
+            {"seatId": "A1", "row": "A", "column": 1, "status": "Available"},
+        ], available=1, total=1)
+        _, bot = make_tracker(feed, owner="55")        # the owner may grab
+        bot.taps(55, "map:dune:0")
+        bot.taps(55, "s:A1")
+        bot.taps(55, "g")
+        self.assertTrue(any("Can't grab seats here" in t for t in bot.to("55")))
+
+    def test_pick_two_together_chooses_a_free_adjacent_pair(self):
+        feed = FakeFeed()
+        feed.add(movie("dune", title="Dune", now_showing=True),
+                 [dict(show(BASHUNDHARA), id="show-x")])
+        feed.set_availability("show-x", seats=[
+            {"seatId": f"A{col}", "row": "A", "column": col, "status": "Available"}
+            for col in range(1, 6)], available=5, total=5)
+        _, bot = make_tracker(feed)
+        bot.taps(55, "map:dune:0")
+        bot.taps(55, "pa:2")
+        self.assertIn("Grab 2 seats", bot.to("55")[-1])
+        self.assertIn("Selected:", bot.to("55")[-1])
 
     def test_seat_map_renders_grid_from_availability(self):
         grid, free, total = seat_map({"availableSeats": 1, "totalSeats": 2, "seats": [
@@ -403,11 +471,97 @@ class StateTests(unittest.TestCase):
             unseal("999:OTHER", blob)
 
     def test_file_store_round_trip(self):
-        with tempfile.TemporaryDirectory() as folder:
+        # A plain folder rather than mkdtemp: on Windows a temporary directory can be
+        # locked or permission-restricted, and this test only needs somewhere to write.
+        folder = os.path.join(tempfile.gettempdir(), f"tracker-state-test-{os.getpid()}")
+        shutil.rmtree(folder, ignore_errors=True)
+        os.makedirs(folder, exist_ok=True)
+        try:
             store = FileStore(os.path.join(folder, "state.json"))
             self.assertEqual(store.load(), {})
             store.save({"release_dates": {"doomsday": "2026-12-18"}})
             self.assertEqual(store.load(), {"release_dates": {"doomsday": "2026-12-18"}})
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
+
+class AccountTests(unittest.TestCase):
+    def test_owner_connects_an_account_and_the_password_message_is_deleted(self):
+        feed = FakeFeed(); feed.add(movie("doomsday"))
+        _, bot = make_tracker(feed, owner="55")
+        bot.says("55", "/login")
+        self.assertTrue(any("Connect your Star Cineplex account" in t for t in bot.to("55")))
+        bot.says("55", "me@example.com")
+        bot.says("55", "correct horse battery")
+        self.assertEqual(bot.accounts["55"]["email"], "me@example.com")
+        self.assertEqual(bot.accounts["55"]["password"], "correct horse battery")
+        # both the address and the password messages are removed on the way in
+        self.assertEqual([chat for chat, _ in bot.deleted], ["55", "55"])
+
+    def test_a_chat_that_is_not_allowed_cannot_connect_an_account(self):
+        feed = FakeFeed(); feed.add(movie("doomsday"))
+        _, bot = make_tracker(feed, owner="1")
+        bot.says("55", "/login")
+        self.assertNotIn("55", bot.accounts)
+        self.assertTrue(any("isn't switched on for this chat" in t for t in bot.to("55")))
+
+    def test_logout_forgets_the_account(self):
+        feed = FakeFeed(); feed.add(movie("doomsday"))
+        _, bot = make_tracker(feed, owner="55")
+        bot.says("55", "/login")
+        bot.says("55", "me@example.com")
+        bot.says("55", "secret")
+        bot.says("55", "/logout")
+        self.assertNotIn("55", bot.accounts)
+
+    def test_cancel_stops_the_sign_in_and_stores_nothing(self):
+        feed = FakeFeed(); feed.add(movie("doomsday"))
+        _, bot = make_tracker(feed, owner="55")
+        bot.says("55", "/login")
+        bot.says("55", "/cancel")
+        self.assertNotIn("55", bot.accounts)
+
+
+class BookingTests(unittest.TestCase):
+    def test_money_formats_taka(self):
+        self.assertEqual(booking.money(50000), "৳500")
+        self.assertEqual(booking.money(12345), "৳123.45")
+        self.assertEqual(booking.money(0), "")
+
+    def test_find_payment_url_finds_the_gateway_link(self):
+        payload = {"intentId": "abc", "gatewayUrl":
+                   "https://sandbox.sslcommerz.com/EasyCheckOut/testcde"}
+        self.assertEqual(booking.find_payment_url(payload),
+                         "https://sandbox.sslcommerz.com/EasyCheckOut/testcde")
+
+    def test_find_payment_url_ignores_the_cinemas_own_links(self):
+        payload = {"href": "https://starcineplex.com/checkout?x=1",
+                   "api": "https://api.kichole.com/ticketing/api/payments"}
+        self.assertEqual(booking.find_payment_url(payload), "")
+
+    def test_payment_url_must_leave_the_cinema(self):
+        self.assertFalse(booking.looks_like_payment_url("https://starcineplex.com/checkout"))
+        self.assertTrue(booking.looks_like_payment_url("https://securepay.sslcommerz.com/x"))
+
+    def test_seats_from_availability_picks_an_adjacent_pair_near_the_middle(self):
+        seats = [{"seatId": f"{row}{col}", "row": row, "column": col,
+                  "status": "Available"} for row in "ABCDE" for col in range(1, 11)]
+        chosen = booking.seats_from_availability({"seats": seats}, 2)
+        self.assertEqual(len(chosen), 2)
+        self.assertEqual(chosen[0][0], chosen[1][0])                     # same row
+        self.assertEqual(int(chosen[1][1:]) - int(chosen[0][1:]), 1)     # side by side
+        self.assertEqual(chosen[0][0], "C")                              # middle row
+
+    def test_seats_from_availability_never_splits_across_a_gap(self):
+        seats = [{"seatId": "A1", "row": "A", "column": 1, "status": "Available"},
+                 {"seatId": "A2", "row": "A", "column": 2, "status": "Booked"},
+                 {"seatId": "A3", "row": "A", "column": 3, "status": "Available"}]
+        self.assertEqual(booking.seats_from_availability({"seats": seats}, 2), [])
+
+    def test_grab_with_no_seats_never_opens_a_browser(self):
+        result = booking.Grabber(None).grab("1", "show", [])
+        self.assertFalse(result.ok)
+        self.assertIn("No seats", result.error)
 
 
 if __name__ == "__main__":
