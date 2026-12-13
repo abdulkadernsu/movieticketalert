@@ -17,7 +17,7 @@ import urllib.request
 from datetime import datetime
 
 from .config import DHAKA
-from .detect import earliest_open_show, summary_line, text_of
+from .detect import find_events, text_of
 
 SEND_GAP_SECONDS = 0.05      # Telegram allows roughly 30 messages a second
 GONE_HINTS = ("blocked", "deactivated", "chat not found", "kicked", "not a member")
@@ -109,6 +109,7 @@ class TelegramChannel:
         self.subs: dict[str, set[str]] = {}     # chat id -> set of movie slugs
         self.changed = False
         self._offset: int | None = None
+        self._venue_cache: dict[str, str] | None = None
 
     # -- subscriptions --
     def set_subs(self, plain: dict) -> None:
@@ -254,6 +255,14 @@ class TelegramChannel:
             self.log(f"Could not load the {kind} list ({type(error).__name__}).")
             return []
 
+    def _venues(self) -> dict[str, str]:
+        if self._venue_cache is None:
+            try:
+                self._venue_cache = self.feed.venues() if self.feed else {}
+            except Exception:  # noqa: BLE001
+                self._venue_cache = {}
+        return self._venue_cache
+
     def _find(self, slug: str) -> dict | None:
         return next((m for m in self._catalog() if m.get("slug") == slug), None)
 
@@ -348,27 +357,45 @@ class TelegramChannel:
             return
         title = text_of(movie.get("title")) or slug
         subscribed = slug in self.subs.get(chat, set())
-        lines = [f"🎬 {title}", movie_status(movie)]
-        book_url = ""
+        lines = [f"🎬 {title}", movie_status(movie), ""]
+        selling_events: list = []
+        listed_events: list = []
         try:
             today = datetime.now(DHAKA).date()
             shows = self.feed.shows(movie["id"]) if self.feed else []
-            lines.append(summary_line(movie, shows, today))
-            soonest = earliest_open_show(shows, today)
-            if soonest and soonest.get("id") and self.cfg:
-                book_url = self.cfg.show_url(str(soonest["id"]))
+            events = find_events(movie, shows, self._venues(), today,
+                                 self.cfg.primary_venue if self.cfg else "bashundhara",
+                                 show_url=self.cfg.show_url if self.cfg else None)
+            selling_events = [e for e in events if e.kind == "selling"]
+            listed_events = [e for e in events if e.kind == "listed"]
         except Exception:  # noqa: BLE001
             pass
+
+        if selling_events:
+            lines.append("🎟 Showing now — booking open at:")
+            for event in selling_events:
+                when = event.lines[0].split(": ", 1)[-1].split(",")[0] if event.lines else ""
+                lines.append(f"{'★ ' if event.primary else '• '}{event.venue}"
+                             + (f"  (next {when})" if when else ""))
+        elif listed_events:
+            lines.append("📅 Showtimes listed (booking not open yet) at:")
+            for event in listed_events:
+                lines.append(f"{'★ ' if event.primary else '• '}{event.venue}")
+        else:
+            lines.append("No branches have showtimes for this yet.")
         lines.append("")
         lines.append("🔔 You'll be alerted when tickets open." if subscribed
-                     else "Not tracking this yet.")
+                     else "Not tracking this yet — tap below to get alerted.")
+
         keyboard = []
         if subscribed:
             keyboard.append([{"text": "🔕 Stop this alert", "callback_data": f"uns:{slug}"[:64]}])
         else:
             keyboard.append([{"text": "🔔 Alert me", "callback_data": f"sub:{slug}"[:64]}])
-        if book_url:
-            keyboard.append([{"text": "🎟 Pick seats & pay", "url": book_url}])
+        for event in selling_events[:8]:          # one booking button per branch
+            if event.book_url:
+                branch = event.venue.split(",")[0]
+                keyboard.append([{"text": f"🎟 Book — {branch}"[:64], "url": event.book_url}])
         keyboard.append([{"text": "⬅ Back",
                           "callback_data": "list:ns" if is_now_showing(movie) else "list:cs"}])
         caption = "\n".join(lines)[:1024]

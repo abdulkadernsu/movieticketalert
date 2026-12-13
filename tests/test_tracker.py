@@ -291,6 +291,19 @@ class BotTests(unittest.TestCase):
         bot.taps(55, "m:dune")
         self.assertTrue(any("/shows/show-9/seats" in t for t in bot.to("55")))
 
+    def test_detail_card_names_the_branches_with_a_button_each(self):
+        feed = FakeFeed()
+        feed.add(movie("dune", title="Dune", now_showing=True), [
+            dict(show(BASHUNDHARA), id="b1"), dict(show(SKS), id="s1")])
+        _, bot = make_tracker(feed)
+        bot.taps(55, "m:dune")
+        card = bot.to("55")[-1]
+        self.assertIn("Bashundhara City Shopping Mall", card)   # branch named in the text
+        self.assertIn("SKS Tower", card)
+        self.assertIn("Book — Bashundhara City Shopping Mall", card)  # per-branch button
+        self.assertIn("/shows/b1/seats", card)
+        self.assertLess(card.index("Bashundhara"), card.index("SKS"))  # primary first
+
     def test_detail_falls_back_to_text_without_a_poster(self):
         feed = FakeFeed(); feed.add(movie("dune", title="Dune", poster=""))
         _, bot = make_tracker(feed)
