@@ -132,9 +132,11 @@ class FakeTelegram(TelegramChannel):
         return [text for cid, text in self.outbox if cid == str(chat)]
 
 
-def make_tracker(feed, store=None, owner="1", default="doomsday"):
+def make_tracker(feed, store=None, owner="1", default="doomsday", booker=False):
     env = {"TELEGRAM_BOT_TOKEN": TOKEN, "TELEGRAM_CHAT_ID": owner,
            "MOVIE_SLUG": default, "HEARTBEAT": "0"}
+    if booker:
+        env["BOOKER"] = "1"                 # seat grabbing is off unless asked for
     with mock.patch.dict(os.environ, env, clear=True), mock.patch("tracker.config.load_dotenv"):
         cfg = load_config()
     bot = FakeTelegram(feed, cfg, owner)
@@ -328,6 +330,34 @@ class BotTests(unittest.TestCase):
         _, body = render(events, "Doomsday", "https://x.test/m")
         self.assertIn("12 of 248 seats left", body)
 
+    def test_seat_map_is_read_only_and_links_to_the_site_by_default(self):
+        feed = FakeFeed()
+        feed.add(movie("dune", title="Dune", now_showing=True),
+                 [dict(show(BASHUNDHARA), id="show-x")])
+        feed.set_availability("show-x", seats=[
+            {"seatId": "A1", "row": "A", "column": 1, "status": "Available"},
+            {"seatId": "A2", "row": "A", "column": 2, "status": "Booked"},
+        ], available=1, total=2)
+        _, bot = make_tracker(feed, owner="55")       # even the owner: grabbing is off
+        bot.taps(55, "map:dune:0")
+        seats = bot.to("55")[-1]
+        self.assertIn("✕", seats)                      # the booked seat is drawn as taken
+        self.assertIn("1 of 2 free", seats)
+        self.assertIn("Book these seats(https://starcineplex.com/shows/show-x/seats)", seats)
+        self.assertNotIn("Grab", seats)                # no grab button, no seat buttons
+        self.assertNotIn("| A1", seats)
+        bot.taps(55, "s:A1")                           # a stale seat button does nothing
+        self.assertNotIn("Selected", bot.to("55")[-1])
+
+    def test_login_is_refused_while_grabbing_is_off(self):
+        feed = FakeFeed(); feed.add(movie("doomsday"))
+        _, bot = make_tracker(feed, owner="55")
+        bot.says("55", "/login")
+        self.assertTrue(any("switched off on this bot" in t for t in bot.to("55")))
+        bot.says("55", "hunter2")                      # not swallowed as a password
+        self.assertNotIn("55", bot.accounts)
+        self.assertEqual(bot.deleted, [])
+
     def test_seat_picker_draws_the_hall_and_offers_only_free_seats(self):
         feed = FakeFeed()
         feed.add(movie("dune", title="Dune", now_showing=True),
@@ -337,7 +367,7 @@ class BotTests(unittest.TestCase):
             {"seatId": "A2", "row": "A", "column": 2, "status": "Booked"},
             {"seatId": "B1", "row": "B", "column": 1, "status": "Available"},
         ], available=2, total=3)
-        _, bot = make_tracker(feed)
+        _, bot = make_tracker(feed, owner="55", booker=True)
         bot.taps(55, "m:dune")                        # detail card offers a Seats button
         self.assertIn("Seats — Bashundhara City Shopping Mall", bot.to("55")[-1])
         bot.taps(55, "map:dune:0")                    # open the seat picker
@@ -356,7 +386,7 @@ class BotTests(unittest.TestCase):
             {"seatId": "A1", "row": "A", "column": 1, "status": "Available",
              "category": "premium"},
         ], available=1, total=1)
-        _, bot = make_tracker(feed)
+        _, bot = make_tracker(feed, owner="55", booker=True)
         bot.taps(55, "map:dune:0")
         bot.taps(55, "s:A1")
         selected = bot.to("55")[-1]
@@ -376,7 +406,7 @@ class BotTests(unittest.TestCase):
             {"seatId": "A2", "row": "A", "column": 2, "status": "Available",
              "category": "premium"},
         ], available=2, total=2)
-        _, bot = make_tracker(feed)
+        _, bot = make_tracker(feed, owner="55", booker=True)
         bot.taps(55, "map:dune:0")
         bot.taps(55, "s:A1")
         bot.taps(55, "s:A2")
@@ -389,10 +419,13 @@ class BotTests(unittest.TestCase):
         feed.set_availability("show-x", seats=[
             {"seatId": "A1", "row": "A", "column": 1, "status": "Available"},
         ], available=1, total=1)
-        _, bot = make_tracker(feed, owner="55")        # the owner may grab
+        _, bot = make_tracker(feed, owner="55", booker=True)     # the owner may grab
         bot.taps(55, "map:dune:0")
         bot.taps(55, "s:A1")
-        bot.taps(55, "g")
+        # Never let a test start a real browser, whatever is installed on this machine.
+        with mock.patch("tracker.notify.booking.available",
+                        return_value=(False, "Seat grabbing needs Playwright.")):
+            bot.taps(55, "g")
         self.assertTrue(any("Can't grab seats here" in t for t in bot.to("55")))
 
     def test_pick_two_together_chooses_a_free_adjacent_pair(self):
@@ -402,7 +435,7 @@ class BotTests(unittest.TestCase):
         feed.set_availability("show-x", seats=[
             {"seatId": f"A{col}", "row": "A", "column": col, "status": "Available"}
             for col in range(1, 6)], available=5, total=5)
-        _, bot = make_tracker(feed)
+        _, bot = make_tracker(feed, owner="55", booker=True)
         bot.taps(55, "map:dune:0")
         bot.taps(55, "pa:2")
         self.assertIn("Grab 2 seats", bot.to("55")[-1])
@@ -488,7 +521,7 @@ class StateTests(unittest.TestCase):
 class AccountTests(unittest.TestCase):
     def test_owner_connects_an_account_and_the_password_message_is_deleted(self):
         feed = FakeFeed(); feed.add(movie("doomsday"))
-        _, bot = make_tracker(feed, owner="55")
+        _, bot = make_tracker(feed, owner="55", booker=True)
         bot.says("55", "/login")
         self.assertTrue(any("Connect your Star Cineplex account" in t for t in bot.to("55")))
         bot.says("55", "me@example.com")
@@ -500,14 +533,14 @@ class AccountTests(unittest.TestCase):
 
     def test_a_chat_that_is_not_allowed_cannot_connect_an_account(self):
         feed = FakeFeed(); feed.add(movie("doomsday"))
-        _, bot = make_tracker(feed, owner="1")
+        _, bot = make_tracker(feed, owner="1", booker=True)
         bot.says("55", "/login")
         self.assertNotIn("55", bot.accounts)
         self.assertTrue(any("isn't switched on for this chat" in t for t in bot.to("55")))
 
     def test_logout_forgets_the_account(self):
         feed = FakeFeed(); feed.add(movie("doomsday"))
-        _, bot = make_tracker(feed, owner="55")
+        _, bot = make_tracker(feed, owner="55", booker=True)
         bot.says("55", "/login")
         bot.says("55", "me@example.com")
         bot.says("55", "secret")
@@ -516,7 +549,7 @@ class AccountTests(unittest.TestCase):
 
     def test_cancel_stops_the_sign_in_and_stores_nothing(self):
         feed = FakeFeed(); feed.add(movie("doomsday"))
-        _, bot = make_tracker(feed, owner="55")
+        _, bot = make_tracker(feed, owner="55", booker=True)
         bot.says("55", "/login")
         bot.says("55", "/cancel")
         self.assertNotIn("55", bot.accounts)
@@ -562,6 +595,12 @@ class BookingTests(unittest.TestCase):
         result = booking.Grabber(None).grab("1", "show", [])
         self.assertFalse(result.ok)
         self.assertIn("No seats", result.error)
+
+    def test_login_url_points_at_the_sites_login_page(self):
+        cfg, _ = make_tracker(FakeFeed())[0].cfg, None
+        self.assertEqual(booking.login_url(cfg), "https://starcineplex.com/login?returnTo=%2F")
+        self.assertEqual(booking.login_url(cfg, "/shows/x/seats"),
+                         "https://starcineplex.com/login?returnTo=%2Fshows%2Fx%2Fseats")
 
 
 if __name__ == "__main__":

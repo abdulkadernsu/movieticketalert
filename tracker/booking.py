@@ -20,6 +20,18 @@ Step 5 is the "payment link": the hold is already ours, and paying on that link 
 all that is left. The hold only lasts a couple of minutes, so the link is sent the
 moment it exists.
 
+Status: experimental, and switched off by default (BOOKER=0)
+------------------------------------------------------------
+Tested against the live site on 13 Dec 2026: with a signed-in session the seat map
+loads and the seat is selected, but the site then shows a Cloudflare security check
+before it will hold anything, and that check does not pass in a browser a program
+is driving -- not even with a person clicking it. The same happens on the sign-in
+form, which is why `--login` starts ordinary Chrome and drives nothing. So today a
+grab stops at step 2 with a clear message, and the bot's Book button (the official
+seat page in the person's own browser) is the way to buy. This module does not try
+to disguise the browser or solve the check; if the site relaxes it, BOOKER=1 turns
+grabbing back on.
+
 Everything here is optional: if Playwright or the browser is missing the bot still
 alerts exactly as before, and simply cannot grab.
 """
@@ -282,38 +294,35 @@ class Grabber:
         return True
 
     def _sign_in_with_password(self, page, email: str, password: str) -> None:
-        page.goto(f"{self.cfg.site_base}/auth/sign-in?returnTo=%2F",
-                  wait_until="domcontentloaded")
-        time.sleep(1.2)
-        # Some builds ask for both at once, others take the address first.
-        address = page.locator('input[type="email"], input[name="email"]').first
-        if not address.count():
-            raise BookingError("The site's sign-in form did not appear.")
-        address.fill(email)
-        if page.locator('input[type="password"]').first.count():
-            page.locator('input[type="password"]').first.fill(password)
-            self._submit(page)
+        """Fill the site's /login form (e-mail and password on one page).
+
+        The form carries its own "verify you are human" check. It usually clears by
+        itself in a real Chrome; when it does not, only a person can finish it, which
+        is what `python -m tracker --login` is for.
+        """
+        page.goto(login_url(self.cfg), wait_until="domcontentloaded")
+        try:
+            page.wait_for_selector('input[name="email"], input[type="email"]', timeout=20000)
+        except Exception:  # noqa: BLE001
+            raise BookingError("The site's sign-in form did not appear.") from None
+        page.locator('input[name="email"], input[type="email"]').first.fill(email)
+        page.locator('input[name="password"], input[type="password"]').first.fill(password)
+        time.sleep(3.0)                     # give the human check a moment to clear
+        self._submit(page)
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            if "/login" not in page.url:
+                break
+            time.sleep(0.5)
         else:
-            self._submit(page)
-            try:
-                page.wait_for_selector('input[type="password"]', timeout=15000)
-                page.locator('input[type="password"]').first.fill(password)
-                self._submit(page)
-            except Exception:  # noqa: BLE001
-                if page.locator('input[inputmode="numeric"], input[name="code"]').count():
-                    raise BookingError(
-                        "Star Cineplex sent a one-time code to your e-mail, which only "
-                        "you can read. Sign in once in a browser with: "
-                        "python -m tracker --login") from None
-                raise BookingError("The password step never appeared on the sign-in page.") from None
-        time.sleep(2.0)
+            raise BookingError(
+                "Star Cineplex did not accept the sign-in. Either the e-mail or password "
+                "is wrong, or the site wants a person to pass its human check. Sign in "
+                "once yourself with: python -m tracker --login")
+        time.sleep(1.0)
 
     def _submit(self, page) -> None:
-        for selector, name in (
-                ('button[type="submit"]', None),
-                ('button:has-text("Sign in")', None),
-                ('button:has-text("Continue")', None),
-                ('button:has-text("Next")', None)):
+        for selector in ('button[type="submit"]', 'button:has-text("Sign in")'):
             try:
                 button = page.locator(selector).first
                 if button.count() and button.is_visible():
@@ -347,9 +356,17 @@ class Grabber:
                 seat.click(timeout=8000)
             except Exception:  # noqa: BLE001
                 raise BookingError(f"Seat {label} could not be selected — it may be taken.") from None
-            time.sleep(0.25)          # let the site's own lock call land
+            for _ in range(12):       # up to 3 s for the site to accept or refuse the hold
+                time.sleep(0.25)
+                if page.locator(HOLD_ERROR).count() or page.locator(COUNTDOWN).count():
+                    break
             if page.locator(HOLD_ERROR).count():
                 message = _text(page, HOLD_ERROR)
+                if "security check" in message.lower() or page.locator(TURNSTILE).count():
+                    raise BookingError(
+                        "Star Cineplex asked for its security check before holding "
+                        "seats, and it does not accept a bot-driven browser. Use the "
+                        "Book button to pick these seats on the official page.")
                 raise BookingError(message or "The site refused to hold those seats.")
 
     def _find_seat(self, page, label: str):
@@ -506,36 +523,89 @@ def _text(page, selector: str) -> str:
 
 # ---- signing in ------------------------------------------------------------------------
 
-def login(cfg, log=print, timeout: float = 300.0, who: str = "") -> bool:
-    """Open a real Chrome window so the owner can sign in (and solve any check) once.
+def login_url(cfg, return_to: str = "/") -> str:
+    """The site's sign-in page (checked live: /login, not the bundle's /auth/sign-in)."""
+    from urllib.parse import quote
+    return f"{cfg.site_base}/login?returnTo={quote(return_to, safe='')}"
 
-    The session lives in the profile folder afterwards, so grabs do not need the
-    password at all -- and the site's e-mail one-time code stays a human step.
+
+CHROME_PATHS = (
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+)
+
+
+def find_chrome() -> str:
+    import shutil
+    for path in CHROME_PATHS:
+        if os.path.isfile(path):
+            return path
+    for name in ("google-chrome", "google-chrome-stable", "chrome"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return ""
+
+
+def login(cfg, log=print, timeout: float = 900.0, who: str = "") -> bool:
+    """Let the owner sign in to Star Cineplex once, in ordinary Chrome.
+
+    Chrome is started the normal way, not under automation: the site's sign-in form
+    has a "verify you are human" check, and that check refuses a browser that is
+    being remote-controlled -- even with a person at the keyboard. Nothing is driven
+    here; the person signs in and closes the window, and afterwards we only look at
+    whether a session exists.
 
     The profile is named after the chat that will grab with it (the owner's chat id
     by default), because a grab opens the profile of the chat that asked for it.
     """
-    sync_playwright = _load_sync_playwright()
+    import subprocess
+    _load_sync_playwright()                      # fail early if grabbing cannot work
     grabber = Grabber(cfg, log)
     owners = list(getattr(cfg, "telegram_chat_ids", None) or [])
     who = str(who or (owners[0] if owners else "owner"))
+    chrome = find_chrome()
+    if not chrome:
+        log("Google Chrome was not found. Install it, then run --login again.")
+        return False
+    profile = os.path.abspath(grabber.profile_dir(who))
+    os.makedirs(profile, exist_ok=True)
+    opened = time.monotonic()
+    process = subprocess.Popen([chrome, f"--user-data-dir={profile}", "--no-first-run",
+                                "--no-default-browser-check", login_url(cfg)])
+    log("A Chrome window is open on the Star Cineplex sign-in page.")
+    log("Sign in there, then CLOSE that Chrome window. Waiting for you to close it...")
+    try:
+        process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        log("The window is still open after 15 minutes. Close it and run --login again.")
+        return False
+    if time.monotonic() - opened < 5:
+        # Chrome hands a new tab to a window that already has this profile, then exits.
+        log("Another Chrome window is already using the bot's profile. Close it "
+            "(it may be a leftover from an earlier attempt) and run --login again.")
+        return False
+    time.sleep(1.5)                              # let Chrome finish writing its cookies
+    if session_saved(cfg, who, log):
+        log("Signed in. The session is saved.")
+        return True
+    log("That window closed without a sign-in being saved.")
+    return False
+
+
+def session_saved(cfg, who: str, log=print) -> bool:
+    """Whether the saved browser profile for this chat holds a live session."""
+    sync_playwright = _load_sync_playwright()
+    grabber = Grabber(cfg, log)
     with sync_playwright() as pw:
-        browser = grabber._launch(pw, who, headless=False)   # a person has to see it
+        browser = grabber._launch(pw, who, headless=True)
         try:
             page = browser.pages[0] if browser.pages else browser.new_page()
-            page.goto(f"{cfg.site_base}/auth/sign-in?returnTo=%2F",
-                      wait_until="domcontentloaded")
-            log("A Chrome window is open. Sign in to Star Cineplex there.")
-            log("The window closes by itself once you are signed in (or after 5 minutes).")
-            deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline:
-                if grabber._signed_in(page):
-                    log("Signed in. The session is saved.")
-                    return True
-                try:
-                    page.wait_for_timeout(1000)
-                except Exception:  # noqa: BLE001  (window closed by the person)
-                    return False
+            page.goto(f"{cfg.site_base}/", wait_until="domcontentloaded", timeout=NAV_TIMEOUT)
+            page.wait_for_timeout(1500)
+            return grabber._signed_in(page)
+        except Exception:  # noqa: BLE001
             return False
         finally:
             try:

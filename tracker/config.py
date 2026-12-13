@@ -95,7 +95,8 @@ def load_config() -> Config:
         github_api=_env("GITHUB_API_URL", "https://api.github.com").rstrip("/"),
         workflow_file=_env("WORKFLOW_FILE", "tracker.yml"),
         workflow_ref=_env("GITHUB_REF_NAME", "main"),
-        booker_enabled=_env("BOOKER", "1") != "0",
+        # Off by default: the site's security check refuses a bot-driven browser.
+        booker_enabled=_env("BOOKER", "0") == "1",
         booker_headless=_env("BOOKER_HEADLESS", "0") == "1",
         booker_profile=_env("BOOKER_PROFILE", ".browser-profile"),
         booker_diagnostics=_env("BOOKER_DIAGNOSTICS", "diagnostics"),

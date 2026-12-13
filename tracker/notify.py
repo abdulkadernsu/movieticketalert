@@ -228,14 +228,16 @@ class TelegramChannel:
 
     # -- the conversation (browse and subscribe) --
     def setup(self) -> None:
+        commands = [
+            {"command": "start", "description": "Browse films and set alerts"},
+            {"command": "movies", "description": "See all films"},
+            {"command": "alerts", "description": "Films you're tracking"},
+        ]
+        if self.cfg and self.cfg.booker_enabled:
+            commands.append({"command": "login", "description": "Connect your booking account"})
+        commands.append({"command": "stop", "description": "Stop all alerts"})
         try:
-            self._call("setMyCommands", {"commands": [
-                {"command": "start", "description": "Browse films and set alerts"},
-                {"command": "movies", "description": "See all films"},
-                {"command": "alerts", "description": "Films you're tracking"},
-                {"command": "login", "description": "Connect your booking account"},
-                {"command": "stop", "description": "Stop all alerts"},
-            ]})
+            self._call("setMyCommands", {"commands": commands})
         except TelegramError:
             pass
 
@@ -309,7 +311,10 @@ class TelegramChannel:
 
     # -- linking a Star Cineplex account (needed before seats can be held) --
     def can_book(self, chat: str) -> bool:
-        """Seat grabbing is opt-in per account: an explicit list, or the owner."""
+        """Seat grabbing is off unless BOOKER=1, and then only for an explicit list
+        of chats (or the owner)."""
+        if not (self.cfg and self.cfg.booker_enabled):
+            return False
         allowed = (self.cfg.booking_chats if self.cfg else []) or self.owner_ids
         return str(chat) in {str(item) for item in allowed}
 
@@ -330,14 +335,15 @@ class TelegramChannel:
             pass
 
     def _start_login(self, chat: str) -> None:
+        if not (self.cfg and self.cfg.booker_enabled):
+            self._send_one(chat, "🎟 Seat grabbing is switched off on this bot. "
+                           "Use the Book button on a showtime to pick seats and pay on "
+                           "the official page.", silent=False)
+            return
         if not self.can_book(chat):
             self._send_one(chat, "🎟 Seat grabbing isn't switched on for this chat.\n\n"
                            "The owner can add you with the BOOKING_CHATS setting.",
                            silent=False)
-            return
-        if self.cfg and not self.cfg.booker_enabled:
-            self._send_one(chat, "🎟 Seat grabbing is switched off for this bot "
-                           "(BOOKER=0). Alerts still work.", silent=False)
             return
         ready, why = booking.available(self.cfg) if self.cfg else (True, "")
         note = "" if ready else f"\n\n⚠️ Not ready on this machine yet: {why}"
@@ -635,6 +641,18 @@ class TelegramChannel:
                 f"🕒 {html.escape(pick['when'])}")
         if free is not None and total:
             head += f"  ·  {free} of {total} free"
+        if not self.can_book(chat):
+            # The usual case: a live map of the hall and a link to book on the site.
+            if grid:
+                body = (f"\n\n<pre>{html.escape(grid)}</pre>\n· free   ✕ taken\n\n"
+                        "Tap Book to pick your seats and pay on the official page.")
+            else:
+                body = "\n\nSeat details aren't available for this show right now."
+            keyboard = []
+            if pick.get("book_url"):
+                keyboard.append([{"text": "🎟 Book these seats", "url": pick["book_url"]}])
+            keyboard.append([{"text": "⬅ Back", "callback_data": f"m:{pick['slug']}"[:64]}])
+            return head + body, keyboard
         body = f"\n\n<pre>{html.escape(grid)}</pre>\n· free   ✕ taken   ✅ yours\n" if grid else "\n\n"
 
         selected = sorted(chosen, key=lambda label: (label.rstrip("0123456789"), len(label), label))
@@ -679,6 +697,8 @@ class TelegramChannel:
         pick = self.picks.get(chat)
         if not pick:
             return "Open a showtime's seats first."
+        if not self.can_book(chat):
+            return "Use the Book button to pick seats on the official page."
         label = label.strip().upper()
         chosen: set[str] = pick["seats"]
         if label in chosen:
@@ -715,6 +735,8 @@ class TelegramChannel:
         pick = self.picks.get(chat)
         if not pick:
             return "Open a showtime's seats first."
+        if not self.can_book(chat):
+            return "Use the Book button to pick seats on the official page."
         try:
             want = max(1, min(int(count), 10))
         except ValueError:
